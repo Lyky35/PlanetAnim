@@ -103,7 +103,7 @@ POST-SPEC UPDATES (owner direction, after the first release)
   normal (fractional tangents, digitised in cellAt), so buildings grow straight
   up into space everywhere on the sphere. A constructive connectivity sweep
   bridges the odd digitisation gap instead of deleting voxels (0 floaters kept).
-- The planet is bigger by default: size 224 (was 160), closer camera framing,
+- The planet is bigger by default: size 288 (was 160), closer camera framing,
   and structure heights scale with planet size so towers keep their presence.
 - Ships fly in fleets: each ship class rides one orbit shell whose members carry
   fixed formation offsets (wedge / line astern / climb), so formations fly rigid.
@@ -112,7 +112,7 @@ POST-SPEC UPDATES (owner direction, after the first release)
   starfield with the analytic sun glow; city windows glow only on the hemisphere
   facing away from the sun (in-shader terminator gate).
 - Everything smooth: the voxel grid is gone. The surface is one continuous
-  radially-displaced sphere mesh (2.4·R segments, capped 320) with
+  radially-displaced sphere mesh (2.4·R segments, capped 400) with
   temperature-band biome colours, elevation rock and snow, slope-exposed cliff
   rock and a flat ice cap; oceans are a translucent smooth sphere (lava seas
   share its topology with per-vertex alpha), rivers are the seeded downhill
@@ -120,3 +120,8 @@ POST-SPEC UPDATES (owner direction, after the first release)
   palaces / factories are oriented low-poly primitives (instanced per
   material+shape) with procedural emissive windows gated to the night hemisphere
   in-shader. Moons are noise-displaced smooth spheres. Same seed, same planet.
+- Planet-scale proportions: cities are centred on their sites (the lot budget
+  fills the whole square instead of stopping mid-scan), terrain relief and
+  building heights were rebalanced against the radius (relief ≈ 0.10·R,
+  height scale 0.5–0.9), the default size grew to 288 (clamp 90–384) and the
+  camera moved in so the disc fills the frame.

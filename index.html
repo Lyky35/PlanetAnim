@@ -57,7 +57,7 @@ const qn = (k, d) => { const v = parseFloat(Q.get(k)); return Number.isFinite(v)
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const P = {
   seed: (Q.has('seed') && Number.isFinite(parseInt(Q.get('seed'), 10))) ? (parseInt(Q.get('seed'), 10) | 0) : 12082026,
-  size: clamp(qn('size', 224), 90, 252),          // planet size: smallest 90, largest 252
+  size: clamp(qn('size', 288), 90, 384),          // planet size: smallest 90, largest 384
   ltemp: qn('ltemp', -0.55),                       // lowest temp (poles): negative → freeze/snow
   htemp: qn('htemp', 0.8),                         // highest temp (equator): high → desert/lava
   bloom: clamp(qn('bloom', 0.8), 0, 3),
@@ -137,14 +137,14 @@ async function buildWorld(P, createNoise2D, onProgress) {
   // --- height + temperature fields: unit direction → value --------------------
   function heightRaw(nx, ny, nz) {
     const cont = fbm(nx, ny, nz, 2.3, nA, 4);
-    let hh = cont * R * 0.16;
+    let hh = cont * R * 0.10;
     const mMask = smoothstep(0.05, 0.30, cont);
     // ice sheets are flat: mountain relief fades out inside the frozen cap
     const mt = smoothstep(-0.45, -0.05, tempRaw(nx, ny, nz));
-    if (mMask > 0) hh += ridged(nx, ny, nz, 3.2, nB, 2) * R * 0.08 * mMask * mt;
-    hh += fbm(nx, ny, nz, 9.1, nD, 2) * R * 0.012;
+    if (mMask > 0) hh += ridged(nx, ny, nz, 3.2, nB, 2) * R * 0.055 * mMask * mt;
+    hh += fbm(nx, ny, nz, 9.1, nD, 2) * R * 0.008;
     if (hh < 0) hh *= 1.25;                       // deepen oceans
-    return clamp(hh, -R * 0.075, R * 0.14);
+    return clamp(hh, -R * 0.05, R * 0.09);
   }
   // Cached on a 48³ direction grid — placement queries only; the mesh samples
   // heightRaw directly so the surface stays perfectly smooth.
@@ -172,7 +172,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
   // finite-difference slope exposes bare rock on cliffs, and a noise mottle
   // breaks up the bands. No voxels: one continuous surface, smooth normals.
   function buildTerrain() {
-    const W = clamp(Math.round(R * 2.4), 200, 320);
+    const W = clamp(Math.round(R * 2.4), 200, 400);
     const H = Math.round(W / 2);
     const nv = (H + 1) * W;
     const pos = new Float32Array(nv * 3);
@@ -200,12 +200,12 @@ async function buildWorld(P, createNoise2D, onProgress) {
           else if (t < 0.52) { cr = lerp(96, 156, mottle); cg = lerp(128, 148, mottle); cb = lerp(66, 88, mottle); }
           else if (t < 0.70) { cr = lerp(178, 214, mottle); cg = lerp(170, 192, mottle); cb = lerp(110, 132, mottle); }
           else { cr = 216; cg = 162; cb = 92; }                                   // desert
-          const rockMix = smoothstep(R * 0.07, R * 0.105, h);                     // elevation → rock
+          const rockMix = smoothstep(R * 0.045, R * 0.075, h);                    // elevation → rock
           if (rockMix > 0) { cr = lerp(cr, 112, rockMix); cg = lerp(cg, 114, rockMix); cb = lerp(cb, 122, rockMix); }
-          const snowMix = smoothstep(R * 0.13, R * 0.165, h);                     // …and snow caps
+          const snowMix = smoothstep(R * 0.075, R * 0.105, h);                    // …and snow caps
           if (snowMix > 0) { cr = lerp(cr, 238, snowMix); cg = lerp(cg, 242, snowMix); cb = lerp(cb, 246, snowMix); }
           if (t < -0.22) {                                       // icy highlands in cold bands
-            const iceMix = smoothstep(R * 0.015, R * 0.06, h) * 0.8;
+            const iceMix = smoothstep(R * 0.01, R * 0.04, h) * 0.8;
             cr = lerp(cr, 206, iceMix); cg = lerp(cg, 224, iceMix); cb = lerp(cb, 236, iceMix);
           }
           // steep slopes → bare rock (two tangent samples of the same field)
@@ -438,7 +438,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
   // coverage rule: covered% = count/size*100 → footprint budget per structure
   const budgetPer = Math.max(24, 4 * Math.PI * R * R / P.size);
   // structure heights grow with the planet so towers keep reaching into space
-  const HSZ = clamp(P.size / 160, 1, 1.6);
+  const HSZ = clamp(P.size / 400, 0.5, 0.9);      // heights stay modest vs the radius
 
   const clusters = [];        // city/factory clusters (small shields attach here)
   const shields = [];         // {x,y,z, nx,ny,nz, r, kind, phase}
@@ -446,14 +446,16 @@ async function buildWorld(P, createNoise2D, onProgress) {
   const bolts = [];           // {x,y,z} lab lightning anchors
   const flyers = [];          // shipyard low-orbit crafts  // --- cities + lights (step 3) ----------------------------------------------
   function genCity(s) {
-    const w = clamp(Math.round(Math.sqrt(budgetPer * 1.7)), 8, 36);
-    const half = w >> 1;
     const cap = budgetPer * 1.15;
+    // footprint sized so the lot budget fills the WHOLE square (a mid-scan cap
+    // break would leave a lopsided strip instead of a centred city)
+    const w = clamp(Math.round(Math.sqrt(cap / 2.7)), 8, 36);
+    const half = w >> 1;
     let used = 0;
     outer:
     for (let i = -half; i < half; i++) {
       for (let j = -half; j < half; j++) {
-        if (used >= cap) break outer;
+        if (used >= cap * 1.35) break outer;   // safety only, never the normal stop
         if (i % 5 === 0 || j % 5 === 0) continue;           // street cells
         if (hash01(i * 131 + s.id * 17, j * 197, seed) < 0.30) continue;   // lot gaps
         const bw = 1.7 + hash01(i, j, seed ^ 5) * 1.5;
@@ -1634,7 +1636,7 @@ function frame() {
 
     phaseEl.textContent = 'building scene…';
     await raf();
-    camera.position.set(world.R * 2.15, world.R * 0.68, world.R * 1.26);   // close framing:
+    camera.position.set(world.R * 1.92, world.R * 0.61, world.R * 1.13);   // close framing:
     controls.minDistance = world.R * 1.15;                                 // planet fills the view
     controls.maxDistance = world.R * 7;
     controls.target.set(0, 0, 0);
