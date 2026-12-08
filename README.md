@@ -111,3 +111,12 @@ POST-SPEC UPDATES (owner direction, after the first release)
   from the planet spinning beneath it (one turn per ?daylen). The sky is a black
   starfield with the analytic sun glow; city windows glow only on the hemisphere
   facing away from the sun (in-shader terminator gate).
+- Everything smooth: the voxel grid is gone. The surface is one continuous
+  radially-displaced sphere mesh (2.4·R segments, capped 320) with
+  temperature-band biome colours, elevation rock and snow, slope-exposed cliff
+  rock and a flat ice cap; oceans are a translucent smooth sphere (lava seas
+  share its topology with per-vertex alpha), rivers are the seeded downhill
+  walks pressed into the mesh as blue channels, and cities / labs / shipyards /
+  palaces / factories are oriented low-poly primitives (instanced per
+  material+shape) with procedural emissive windows gated to the night hemisphere
+  in-shader. Moons are noise-displaced smooth spheres. Same seed, same planet.

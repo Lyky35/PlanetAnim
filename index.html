@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PlanetAnim — a spinning voxel planet</title>
+<title>PlanetAnim — a spinning procedural planet</title>
 <link rel="icon" href="data:,">
 <style>
   html,body{margin:0;height:100%;overflow:hidden;background:#04060c;font-family:ui-sans-serif,system-ui,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#dfe7f5}
@@ -106,24 +106,6 @@ function hash3(x, y, z, seed) {
   return (h >>> 0) / 4294967296;
 }
 
-// material ids (Uint8 voxel values)
-const MAT = {
-  AIR:0, ICE:1, SNOW:2, TUNDRA:3, GRASS:4, GRASS2:5, DRY:6, SAND:7, DESERT:8, ROCK:9,
-  LAVA:10, WATER:11, SEABED:12, WALL:13, WALL2:14, WALL3:15, ROOF:16, WINDOW:17,
-  GOLD:18, STONEW:19, PANEL:20, CORE:21, METAL:22, DARKMETAL:23, CHIMNEY:24,
-  CONCRETE:25, ROAD:26, FLOWER:27
-};
-// [r,g,b,flag] — flag: 0 opaque, 1 water, 2 glowA (windows, dimmed by day), 3 glowB (lava/reactor, always hot)
-const FLAG = { OPAQUE:0, WATER:1, GLOWA:2, GLOWB:3 };
-const PALETTE = new Map(Object.entries({
-  1:[232,241,248,0], 2:[246,249,252,0], 3:[169,180,155,0], 4:[85,147,74,0], 5:[71,128,61,0],
-  6:[163,160,84,0], 7:[215,191,120,0], 8:[221,162,79,0], 9:[119,122,130,0], 10:[255,96,32,3],
-  11:[47,111,178,1], 12:[104,101,82,0], 13:[154,160,168,0], 14:[125,131,140,0], 15:[93,99,109,0],
-  16:[58,63,71,0], 17:[255,202,122,2], 18:[230,193,104,0], 19:[233,228,216,0], 20:[24,43,99,0],
-  21:[73,230,255,3], 22:[143,151,163,0], 23:[69,75,85,0], 24:[74,70,64,0], 25:[139,143,148,0],
-  26:[51,54,60,0], 27:[255,118,168,0]
-}).map(([k, v]) => [k | 0, v]));
-
 // Seamless-ish spherical noise: blend the three axis-plane projections of the
 // 2D simplex noise, weighted by |component| — no seams, no pole pinching.
 function sphereNoise(x, y, z, f, fn) {
@@ -141,7 +123,6 @@ function ridged(x, y, z, f, fn, oct) {
   for (let i = 0; i < oct; i++) { const n = 1 - Math.abs(sphereNoise(x, y, z, f, fn)); a += amp * n * n; t += amp; amp *= 0.5; f *= 2.11; }
   return a / t;
 }
-
 // buildWorld runs the whole deterministic pipeline. Fixed generator order:
 // terrain → river → cities + lights → fleet → satellites → landmarks.
 async function buildWorld(P, createNoise2D, onProgress) {
@@ -153,6 +134,20 @@ async function buildWorld(P, createNoise2D, onProgress) {
   const nD = createNoise2D(mulberry32(seed ^ 0x1d3f77));  // detail
   const rng = mulberry32(seed);                            // single placement stream
 
+  // --- height + temperature fields: unit direction → value --------------------
+  function heightRaw(nx, ny, nz) {
+    const cont = fbm(nx, ny, nz, 2.3, nA, 4);
+    let hh = cont * R * 0.16;
+    const mMask = smoothstep(0.05, 0.30, cont);
+    // ice sheets are flat: mountain relief fades out inside the frozen cap
+    const mt = smoothstep(-0.45, -0.05, tempRaw(nx, ny, nz));
+    if (mMask > 0) hh += ridged(nx, ny, nz, 3.2, nB, 2) * R * 0.08 * mMask * mt;
+    hh += fbm(nx, ny, nz, 9.1, nD, 2) * R * 0.012;
+    if (hh < 0) hh *= 1.25;                       // deepen oceans
+    return clamp(hh, -R * 0.075, R * 0.14);
+  }
+  // Cached on a 48³ direction grid — placement queries only; the mesh samples
+  // heightRaw directly so the surface stays perfectly smooth.
   const hCache = new Map();
   function heightAt(x, y, z) {
     const d2 = x * x + y * y + z * z;
@@ -162,104 +157,132 @@ async function buildWorld(P, createNoise2D, onProgress) {
     const key = ((qx + 48) * 97 + (qy + 48)) * 97 + (qz + 48);   // 97³ slots, no collisions
     let h = hCache.get(key);
     if (h === undefined) {
-      const nx = x / d, ny = y / d, nz = z / d;
-      const cont = fbm(nx, ny, nz, 2.3, nA, 4);
-      let hh = cont * R * 0.16;
-      const mMask = smoothstep(0.05, 0.30, cont);
-      if (mMask > 0) hh += ridged(nx, ny, nz, 5.1, nB, 3) * R * 0.10 * mMask;
-      hh += fbm(nx, ny, nz, 9.1, nD, 2) * R * 0.012;
-      if (hh < 0) hh *= 1.25;                       // deepen oceans
-      hh = clamp(hh, -R * 0.075, R * 0.14);
-      hCache.set(key, hh);
-      h = hh;
+      h = heightRaw(x / d, y / d, z / d);
+      hCache.set(key, h);
     }
     return h;
   }
-  function temp01At(x, y, z) {   // 0 = freezing band edge, 1 = lava band edge
-    const d2 = x * x + y * y + z * z;
-    if (d2 < 1) return 0.5;
-    const d = Math.sqrt(d2);
-    const lat = Math.abs(y / d);
-    const pert = sphereNoise(x / d, y / d, z / d, 3.7, nC) * 0.16;
+  function tempRaw(nx, ny, nz) {   // 0 = freezing band edge, 1 = lava band edge
+    const lat = Math.abs(ny);
+    const pert = sphereNoise(nx, ny, nz, 3.7, nC) * 0.09;
     const g = 1 - smoothstep(0.12, 0.92, lat + pert);   // 1 at equator → 0 at poles
-    const t = P.ltemp + (P.htemp - P.ltemp) * g;        // lowest at poles, highest at equator
-    return t;
-  }
-  function surfaceMat(t, h, x, y, z) {
-    if (t > 0.95 && h < R * 0.012) return MAT.LAVA;
-    if (h > R * 0.115 || (t < 0.05 && h > R * 0.05)) return MAT.SNOW;
-    if (h > R * 0.085) return MAT.ROCK;
-    if (t < -0.05) return MAT.ICE;
-    if (t < 0.08) return hash01(x, z, seed) < 0.5 ? MAT.SNOW : MAT.ICE;
-    if (t < 0.24) return MAT.TUNDRA;
-    if (t < 0.46) return hash01(x, z, seed ^ 7) < 0.6 ? MAT.GRASS : MAT.GRASS2;
-    if (t < 0.62) return hash01(x, z, seed ^ 13) < 0.5 ? MAT.DRY : MAT.GRASS;
-    if (t < 0.80) return hash01(x, z, seed ^ 29) < 0.5 ? MAT.SAND : MAT.DRY;
-    return MAT.DESERT;
-  }
-
-  // --- voxel grid -----------------------------------------------------------
-  const radOut = R * 1.14 + 30;                 // fits terrain + tallest spires
-  const C = Math.ceil(radOut) + 1;              // grid half-width — integer, D = 2C stays even
-  const D = C * 2;
-  const vox = new Uint8Array(D * D * D);
-  const vIdx = (x, y, z) => ((x + C) * D + (y + C)) * D + (z + C);
-  const inB = (x, y, z) => x >= -C && x < C && y >= -C && y < C && z >= -C && z < C;
-  const radOut2 = Math.pow(R * 1.14 + 2, 2);
-  let solidCount = 0, surfaceCount = 0, maxTopR2 = 0;
-
-  function fillSlab(x0, x1) {
-    for (let x = x0; x < x1; x++) {
-      const xy = x * x;
-      for (let y = -C; y < C; y++) {
-        const xy2 = xy + y * y;
-        if (xy2 > radOut2) continue;
-        for (let z = -C; z < C; z++) {
-          const d2 = xy2 + z * z;
-          if (d2 > radOut2) continue;
-          const d = Math.sqrt(d2);
-          const h = heightAt(x, y, z);
-          const surfR = R + h;
-          let m = 0;
-          if (d <= surfR) {
-            // solid planet: 4-voxel crust with biome skin, solid rock interior.
-            // The interior guarantees 6-connectivity — a hollow crust would tear
-            // apart wherever quantized terrain steps exceed the crust thickness.
-            const t = temp01At(x, y, z);
-            if (d >= surfR - 0.9) {
-              m = h < -0.004 ? (h > -R * 0.012 ? MAT.SAND : MAT.SEABED) : surfaceMat(t, h, x, y, z);
-              surfaceCount++;
-            } else m = MAT.ROCK;
-          } else if (h < 0 && d <= R) {
-            // ocean / lava sea fill (depth-capped; deep gaps stay invisible)
-            const t = temp01At(x, y, z);
-            if (t > 0.95 && d >= R - 2.5) m = MAT.LAVA;
-            else if (d >= R - 3.5) m = MAT.WATER;
+    return P.ltemp + (P.htemp - P.ltemp) * g;           // lowest at poles, highest at equator
+  }  // --- smooth terrain mesh: a radially displaced sphere, vertex-coloured ------
+  // Temperature bands give the biomes, elevation adds rock and snow caps, a
+  // finite-difference slope exposes bare rock on cliffs, and a noise mottle
+  // breaks up the bands. No voxels: one continuous surface, smooth normals.
+  function buildTerrain() {
+    const W = clamp(Math.round(R * 2.4), 200, 320);
+    const H = Math.round(W / 2);
+    const nv = (H + 1) * W;
+    const pos = new Float32Array(nv * 3);
+    const col = new Float32Array(nv * 3);
+    let vi = 0, maxR = 0;
+    for (let iy = 0; iy <= H; iy++) {
+      const th = iy / H * Math.PI, sth = Math.sin(th), cth = Math.cos(th);
+      for (let ix = 0; ix < W; ix++, vi++) {
+        const ph = ix / W * TAU;
+        const nx = sth * Math.cos(ph), ny = cth, nz = sth * Math.sin(ph);
+        const h = heightRaw(nx, ny, nz);
+        const rr = R + h;
+        if (rr > maxR) maxR = rr;
+        pos[vi * 3] = nx * rr; pos[vi * 3 + 1] = ny * rr; pos[vi * 3 + 2] = nz * rr;
+        const t = tempRaw(nx, ny, nz);
+        const mottle = 0.5 + 0.5 * sphereNoise(nx, ny, nz, 21.3, nD);
+        let cr, cg, cb;
+        if (h < 0) {                                        // seabed: sand shelf → dark deeps
+          const deep = smoothstep(0, R * 0.055, -h);
+          cr = lerp(206, 34, deep); cg = lerp(188, 56, deep); cb = lerp(132, 82, deep);
+        } else {
+          if (t < -0.45) { cr = 224; cg = 234; cb = 242; }                        // polar ice
+          else if (t < 0.12) { cr = 148; cg = 156; cb = 128; }                    // tundra
+          else if (t < 0.32) { cr = lerp(64, 84, mottle); cg = lerp(112, 130, mottle); cb = lerp(54, 62, mottle); }
+          else if (t < 0.52) { cr = lerp(96, 156, mottle); cg = lerp(128, 148, mottle); cb = lerp(66, 88, mottle); }
+          else if (t < 0.70) { cr = lerp(178, 214, mottle); cg = lerp(170, 192, mottle); cb = lerp(110, 132, mottle); }
+          else { cr = 216; cg = 162; cb = 92; }                                   // desert
+          const rockMix = smoothstep(R * 0.07, R * 0.105, h);                     // elevation → rock
+          if (rockMix > 0) { cr = lerp(cr, 112, rockMix); cg = lerp(cg, 114, rockMix); cb = lerp(cb, 122, rockMix); }
+          const snowMix = smoothstep(R * 0.13, R * 0.165, h);                     // …and snow caps
+          if (snowMix > 0) { cr = lerp(cr, 238, snowMix); cg = lerp(cg, 242, snowMix); cb = lerp(cb, 246, snowMix); }
+          if (t < -0.22) {                                       // icy highlands in cold bands
+            const iceMix = smoothstep(R * 0.015, R * 0.06, h) * 0.8;
+            cr = lerp(cr, 206, iceMix); cg = lerp(cg, 224, iceMix); cb = lerp(cb, 236, iceMix);
           }
-          if (m) {
-            vox[vIdx(x, y, z)] = m;
-            solidCount++;
-            if (d2 > maxTopR2) maxTopR2 = d2;
-            // flowers on grassy skins — seeded hash, never rand()
-            if ((m === MAT.GRASS || m === MAT.GRASS2 || m === MAT.DRY) &&
-                hash01(x * 3 + 11, z * 5 - 7, seed ^ 0xF10) < 0.012) {
-              const axx = Math.abs(x), ayy = Math.abs(y), azz = Math.abs(z);
-              let fx = x, fy = y, fz = z;
-              if (ayy >= axx && ayy >= azz) fy += y >= 0 ? 1 : -1;
-              else if (axx >= azz) fx += x >= 0 ? 1 : -1;
-              else fz += z >= 0 ? 1 : -1;
-              if (inB(fx, fy, fz) && vox[vIdx(fx, fy, fz)] === MAT.AIR) {
-                vox[vIdx(fx, fy, fz)] = MAT.FLOWER; solidCount++;
-              }
-            }
-          }
+          // steep slopes → bare rock (two tangent samples of the same field)
+          const refX = Math.abs(ny) < 0.9 ? 0 : 1, refY = Math.abs(ny) < 0.9 ? 1 : 0;
+          let t1x = refY * nz, t1y = -refX * nz, t1z = refX * ny - refY * nx;
+          const tl = Math.hypot(t1x, t1y, t1z) || 1; t1x /= tl; t1y /= tl; t1z /= tl;
+          const t2x = ny * t1z - nz * t1y, t2y = nz * t1x - nx * t1z, t2z = nx * t1y - ny * t1x;
+          const eps = 0.011;
+          let ax2 = nx + t1x * eps, ay2 = ny + t1y * eps, az2 = nz + t1z * eps;
+          let al = Math.hypot(ax2, ay2, az2) || 1;
+          const h1 = heightRaw(ax2 / al, ay2 / al, az2 / al);
+          ax2 = nx + t2x * eps; ay2 = ny + t2y * eps; az2 = nz + t2z * eps;
+          al = Math.hypot(ax2, ay2, az2) || 1;
+          const h2 = heightRaw(ax2 / al, ay2 / al, az2 / al);
+          const cliff = smoothstep(0.38, 0.95, (Math.abs(h1 - h) + Math.abs(h2 - h)) / (eps * R));
+          if (cliff > 0) { cr = lerp(cr, 108, cliff); cg = lerp(cg, 110, cliff); cb = lerp(cb, 118, cliff); }
         }
+        const sh = 0.90 + 0.20 * mottle;
+        col[vi * 3] = cr / 255 * sh; col[vi * 3 + 1] = cg / 255 * sh; col[vi * 3 + 2] = cb / 255 * sh;
       }
     }
+    const idx = new Uint32Array(H * W * 6);
+    let ii = 0;
+    for (let iy = 0; iy < H; iy++) {
+      for (let ix = 0; ix < W; ix++) {
+        const a = iy * W + ix, b = iy * W + (ix + 1) % W;
+        const c = (iy + 1) * W + ix, d = (iy + 1) * W + (ix + 1) % W;
+        idx[ii++] = a; idx[ii++] = b; idx[ii++] = d;
+        idx[ii++] = a; idx[ii++] = d; idx[ii++] = c;
+      }
+    }
+    return { pos, col, idx, W, H, tris: H * W * 2, maxR };
   }
 
-  // --- rivers ---------------------------------------------------------------
-  const riverEnds = [];
+  // --- ocean + lava seas -------------------------------------------------------
+  // One translucent water sphere at sea level (the displaced terrain reads
+  // through it: shallow shelves look light, deeps look dark). Hot planets get
+  // a lava overlay: same topology, per-vertex alpha, a touch above the water.
+  function buildOcean() {
+    const W = 144, H = 72;
+    const rw = R * 0.9995;
+    const nv = (H + 1) * W;
+    const pos = new Float32Array(nv * 3);
+    const col = new Float32Array(nv * 3);
+    const lavaA = new Float32Array(nv);
+    let vi = 0;
+    for (let iy = 0; iy <= H; iy++) {
+      const th = iy / H * Math.PI, sth = Math.sin(th), cth = Math.cos(th);
+      for (let ix = 0; ix < W; ix++, vi++) {
+        const ph = ix / W * TAU;
+        const nx = sth * Math.cos(ph), ny = cth, nz = sth * Math.sin(ph);
+        pos[vi * 3] = nx * rw; pos[vi * 3 + 1] = ny * rw; pos[vi * 3 + 2] = nz * rw;
+        const m = 0.5 + 0.5 * sphereNoise(nx, ny, nz, 13.7, nD);
+        col[vi * 3] = lerp(18, 38, m) / 255;
+        col[vi * 3 + 1] = lerp(56, 96, m) / 255;
+        col[vi * 3 + 2] = lerp(108, 158, m) / 255;
+        const t = tempRaw(nx, ny, nz);
+        const h = heightRaw(nx, ny, nz);
+        lavaA[vi] = smoothstep(0.93, 0.972, t) * smoothstep(R * 0.004, -R * 0.002, h);
+      }
+    }
+    const idx = new Uint32Array(H * W * 6);
+    let ii = 0;
+    for (let iy = 0; iy < H; iy++) {
+      for (let ix = 0; ix < W; ix++) {
+        const a = iy * W + ix, b = iy * W + (ix + 1) % W;
+        const c = (iy + 1) * W + ix, d = (iy + 1) * W + (ix + 1) % W;
+        idx[ii++] = a; idx[ii++] = b; idx[ii++] = d;
+        idx[ii++] = a; idx[ii++] = d; idx[ii++] = c;
+      }
+    }
+    return { pos, col, lavaA, idx, W, H, tris: H * W * 2, r: rw };
+  }  // --- rivers -------------------------------------------------------------------
+  // The same seeded downhill walk as ever; instead of carving voxels it leaves
+  // surface points that paintRivers presses into the terrain mesh as a channel.
+  const riverPts = [];
+  let riverCount = 0;
   function carveRivers() {
     const nRivers = clamp(Math.round(P.size / 12), 6, 22);
     for (let i = 0; i < nRivers; i++) {
@@ -268,16 +291,17 @@ async function buildWorld(P, createNoise2D, onProgress) {
         const u = rng() * 2 - 1, th = rng() * TAU, sr = Math.sqrt(1 - u * u);
         dx = sr * Math.cos(th); dy = u; dz = sr * Math.sin(th);
         if (Math.abs(dy) > 0.8) continue;
-        h = heightAt(Math.round(dx * R), Math.round(dy * R), Math.round(dz * R));
+        h = heightRaw(dx, dy, dz);
         if (h > R * 0.03) break;
       }
       if (h <= R * 0.03) continue;
+      riverCount++;
       // tangent basis: t1 = normalize(cross(up, d)), up = y-axis (or x near the poles)
       const ux = Math.abs(dy) < 0.9 ? 0 : 1, uy = Math.abs(dy) < 0.9 ? 1 : 0, uz = 0;
       let t1x = uy * dz - uz * dy, t1y = uz * dx - ux * dz, t1z = ux * dy - uy * dx;
       let l = Math.hypot(t1x, t1y, t1z) || 1; t1x /= l; t1y /= l; t1z /= l;
       let t2x = dy * t1z - dz * t1y, t2y = dz * t1x - dx * t1z, t2z = dx * t1y - dy * t1x;
-      const stepA = 0.7 / R;                                 // ~0.7 voxel steps → 6-connected ribbon
+      const stepA = 0.7 / R;
       for (let s = 0; s < 420; s++) {
         // downhill search over 8 tangent candidates
         let bestH = h - 0.01, bx = 0, by = 0, bz = 0, found = false;
@@ -289,48 +313,71 @@ async function buildWorld(P, createNoise2D, onProgress) {
           const ny = dy * Math.cos(stepA) + ty * Math.sin(stepA);
           const nz = dz * Math.cos(stepA) + tz * Math.sin(stepA);
           const nl = Math.hypot(nx, ny, nz) || 1;
-          const cx = Math.round(nx / nl * R), cy = Math.round(ny / nl * R), cz = Math.round(nz / nl * R);
-          const nh = heightAt(cx, cy, cz);
+          const nh = heightRaw(nx / nl, ny / nl, nz / nl);
           if (nh < bestH) { bestH = nh; bx = nx / nl; by = ny / nl; bz = nz / nl; found = true; }
         }
         if (!found) break;
         dx = bx; dy = by; dz = bz; h = bestH;
         if (h < -R * 0.005) break;                           // reached the sea
-        // mark water ribbon: surface cell + the cell one step down-slope
-        const wx = Math.round(dx * (R + h)), wy = Math.round(dy * (R + h)), wz = Math.round(dz * (R + h));
-        if (inB(wx, wy, wz)) {
-          const cur = vox[vIdx(wx, wy, wz)];
-          if (cur !== MAT.LAVA && cur !== MAT.WATER) vox[vIdx(wx, wy, wz)] = MAT.WATER;
-        }
-        const wx2 = Math.round(dx * (R + h - 1.1)), wy2 = Math.round(dy * (R + h - 1.1)), wz2 = Math.round(dz * (R + h - 1.1));
-        if (inB(wx2, wy2, wz2)) {
-          const cur2 = vox[vIdx(wx2, wy2, wz2)];
-          if (cur2 === MAT.WATER || cur2 === MAT.ROCK || cur2 === MAT.SAND || cur2 === MAT.SEABED ||
-              cur2 === MAT.GRASS || cur2 === MAT.GRASS2 || cur2 === MAT.SNOW || cur2 === MAT.ICE ||
-              cur2 === MAT.TUNDRA || cur2 === MAT.DRY || cur2 === MAT.DESERT) vox[vIdx(wx2, wy2, wz2)] = MAT.WATER;
-        }
-        riverEnds.push([wx, wy, wz]);
+        const rr = R + h + 0.12;
+        riverPts.push(dx * rr, dy * rr, dz * rr);
       }
     }
   }
-  // --- structure helpers ----------------------------------------------------
-  let siteCounter = 0, structVoxels = 0;
+  // Press river points into the terrain: dip a shallow channel and paint water.
+  function paintRivers(ter) {
+    if (!riverPts.length) return;
+    const pos = ter.pos, col = ter.col;
+    const nv = pos.length / 3;
+    // Hash the path by direction (unit cells). The walk samples a cached height
+    // field, so its points can float a few units off the mesh surface — match
+    // by direction cone + radial shell instead of raw 3D distance.
+    const B = 24;
+    const buckets = new Map();
+    const key = (x, y, z) =>
+      ((Math.floor(x * B) + 24) * 49 + (Math.floor(y * B) + 24)) * 49 + (Math.floor(z * B) + 24);
+    const nPts = riverPts.length / 3;
+    const ru = new Float32Array(nPts * 3);
+    const rr = new Float32Array(nPts);
+    for (let pi = 0; pi < riverPts.length; pi += 3) {
+      const k = pi / 3;
+      const rx = riverPts[pi], ry = riverPts[pi + 1], rz = riverPts[pi + 2];
+      const d = Math.hypot(rx, ry, rz) || 1;
+      ru[k * 3] = rx / d; ru[k * 3 + 1] = ry / d; ru[k * 3 + 2] = rz / d;
+      rr[k] = d;
+      const kk = key(ru[k * 3], ru[k * 3 + 1], ru[k * 3 + 2]);
+      let arr = buckets.get(kk);
+      if (!arr) { arr = []; buckets.set(kk, arr); }
+      arr.push(k);
+    }
+    const COSC = Math.cos(0.034);            // ~4 units half-width: continuous channel
+    for (let vi = 0; vi < nv; vi++) {
+      const x = pos[vi * 3], y = pos[vi * 3 + 1], z = pos[vi * 3 + 2];
+      const dv = Math.hypot(x, y, z) || 1;
+      const ux = x / dv, uy = y / dv, uz = z / dv;
+      const cx = Math.floor(ux * B), cy = Math.floor(uy * B), cz = Math.floor(uz * B);
+      for (let ax = -1; ax <= 1; ax++) for (let ay = -1; ay <= 1; ay++) for (let az = -1; az <= 1; az++) {
+        const arr = buckets.get(((cx + ax + 24) * 49 + (cy + ay + 24)) * 49 + (cz + az + 24));
+        if (!arr) continue;
+        for (const k of arr) {
+          if (ux * ru[k * 3] + uy * ru[k * 3 + 1] + uz * ru[k * 3 + 2] < COSC) continue;
+          if (Math.abs(dv - rr[k]) > 7) continue;
+          pos[vi * 3] -= ux * 0.7;
+          pos[vi * 3 + 1] -= uy * 0.7;
+          pos[vi * 3 + 2] -= uz * 0.7;
+          col[vi * 3] = 64 / 255; col[vi * 3 + 1] = 116 / 255; col[vi * 3 + 2] = 178 / 255;
+        }
+      }
+    }
+  }  // --- sites + structure parts --------------------------------------------------
+  // Structures are no longer voxel stamps: every generator emits oriented
+  // primitive parts (box/cyl/cone/sphere/torus) in a radial site frame, so
+  // buildings stand straight up into space everywhere and the THREE side just
+  // instances them. The site frame's up axis is the true surface normal.
+  let siteCounter = 0;
   const sites = [];
-  const cellFromWorld = (px, py, pz) => [Math.round(px), Math.round(py), Math.round(pz)];
-  function setCell(x, y, z, m) {
-    if (!inB(x, y, z) || m === MAT.AIR) return;
-    const vi = vIdx(x, y, z);
-    if (vox[vi] === 0) solidCount++;          // count genuinely new voxels
-    vox[vi] = m;
-    structVoxels++;
-    const wx = x, wy = y, wz = z;             // world = grid − 0.5 → cell centre is (x,y,z)
-    const d2 = wx * wx + wy * wy + wz * wz;
-    if (d2 > maxTopR2) maxTopR2 = d2;
-  }
-  // Site frame: up = the true radial direction, so every building stands
-  // straight up into space no matter where on the sphere it lands. The tangents
-  // are orthonormal (fractional); cellAt digitises the frame onto the voxel
-  // grid, and the connectivity sweep bridges the odd diagonal step.
+  const parts = [];
+  let maxTopR2 = 0;
   function makeSite(nx, ny, nz, h) {
     const ux = nx, uy = ny, uz = nz;
     // reference axis = the one the radial touches least (never degenerate)
@@ -341,37 +388,36 @@ async function buildWorld(P, createNoise2D, onProgress) {
     } else if (ay <= az) {              // r = normalize(cross(ŷ, u))
       rx = 1 * uz - 0 * uy; ry = 0 * ux - 0 * uz; rz = 0 * uy - 1 * ux;
     } else {                            // r = normalize(cross(ẑ, u))
-      rx = 0 * uy - 1 * uz; ry = 1 * ux - 0 * uz; rz = 0 * uy - 0 * ux;
+      rx = 0 * uz - 1 * uy; ry = 1 * ux - 0 * uz; rz = 0 * uy - 0 * ux;
     }
     const rl = Math.hypot(rx, ry, rz) || 1;
     rx /= rl; ry /= rl; rz /= rl;
     const fx = uy * rz - uz * ry, fy = uz * rx - ux * rz, fz = ux * ry - uy * rx;  // f = u × r
     const A = [nx * (R + h), ny * (R + h), nz * (R + h)];
-    const O = cellFromWorld(A[0], A[1], A[2]);
-    return { id: siteCounter++, dx: nx, dy: ny, dz: nz, h, A, O, ux, uy, uz, rx, ry, rz, fx, fy, fz };
+    const s = {
+      id: siteCounter++, dx: nx, dy: ny, dz: nz, h, A,
+      ux, uy, uz, rx, ry, rz, fx, fy, fz
+    };
+    sites.push(s);
+    return s;
   }
-  function cellAt(s, i, j, k) {
-    return [Math.round(s.O[0] + s.rx * i + s.fx * j + s.ux * k),
-            Math.round(s.O[1] + s.ry * i + s.fy * j + s.uy * k),
-            Math.round(s.O[2] + s.rz * i + s.fz * j + s.uz * k)];
+  // ground level (in site-k units) under a tangent offset (i, j)
+  function groundK(s, i, j) {
+    const px = s.A[0] + s.rx * i + s.fx * j;
+    const py = s.A[1] + s.ry * i + s.fy * j;
+    const pz = s.A[2] + s.rz * i + s.fz * j;
+    const d = Math.hypot(px, py, pz) || 1;
+    return heightRaw(px / d, py / d, pz / d) - s.h;
   }
-  // materials that only ever come from structures — groundTop must ignore them,
-  // otherwise a structure's own writes become "ground" for its next loop and
-  // domes/antennae end up floating above the buildings they sit on.
-  const STRUCT_MATS = new Set([MAT.WALL, MAT.WALL2, MAT.WALL3, MAT.ROOF, MAT.WINDOW,
-    MAT.GOLD, MAT.STONEW, MAT.PANEL, MAT.CORE, MAT.METAL, MAT.DARKMETAL, MAT.CHIMNEY,
-    MAT.CONCRETE, MAT.ROAD, MAT.FLOWER]);
-  function groundTop(s, i, j) {
-    const ox = s.O[0] + s.rx * i + s.fx * j;
-    const oy = s.O[1] + s.ry * i + s.fy * j;
-    const oz = s.O[2] + s.rz * i + s.fz * j;
-    for (let k = 6; k >= -16; k--) {
-      const x = Math.round(ox + s.ux * k), y = Math.round(oy + s.uy * k), z = Math.round(oz + s.uz * k);
-      if (!inB(x, y, z)) continue;
-      const m = vox[vIdx(x, y, z)];
-      if (m && !STRUCT_MATS.has(m)) return k;
-    }
-    return -99;
+  // k = centre height above the site base; parts sink ~0.5-1 into the ground
+  function addPart(s, i, j, k, shape, sx, sy, sz, mat, col, tilt) {
+    parts.push({ s: s.id, i, j, k, shape, sx, sy, sz, mat, col, tilt: tilt || 0 });
+    const tk = k + sy * 0.5;
+    const tx = s.A[0] + s.rx * i + s.fx * j + s.ux * tk;
+    const ty = s.A[1] + s.ry * i + s.fy * j + s.uy * tk;
+    const tz = s.A[2] + s.rz * i + s.fz * j + s.uz * tk;
+    const d2 = tx * tx + ty * ty + tz * tz;
+    if (d2 > maxTopR2) maxTopR2 = d2;
   }
   function findSite(minH, minAng, maxAbsY = 0.88) {
     for (let t = 0; t < 600; t++) {
@@ -385,321 +431,197 @@ async function buildWorld(P, createNoise2D, onProgress) {
         if (nx * s.dx + ny * s.dy + nz * s.dz > Math.cos(minAng)) { ok = false; break; }
       }
       if (!ok) continue;
-      const site = makeSite(nx, ny, nz, h);
-      sites.push(site);
-      return site;
+      return makeSite(nx, ny, nz, h);
     }
     return null;
   }
-  // coverage rule: covered% = count/size*100 → footprint budget per structure = S/size
-  const budgetPer = Math.max(24, surfaceCount / P.size);
+  // coverage rule: covered% = count/size*100 → footprint budget per structure
+  const budgetPer = Math.max(24, 4 * Math.PI * R * R / P.size);
   // structure heights grow with the planet so towers keep reaching into space
   const HSZ = clamp(P.size / 160, 1, 1.6);
 
-  const shipyardSites = [];
   const clusters = [];        // city/factory clusters (small shields attach here)
   const shields = [];         // {x,y,z, nx,ny,nz, r, kind, phase}
   const smokeStacks = [];     // {x,y,z, nx,ny,nz}
   const bolts = [];           // {x,y,z} lab lightning anchors
-  const flyers = [];          // shipyard low-orbit crafts
-
-  function towerAt(s, i0, j0, bw, bd, bh, wallMat, gtArr, w, half) {
-    for (let ci = i0; ci < i0 + bw; ci++) {
-      for (let cj = j0; cj < j0 + bd; cj++) {
-        const gi = ci + half, gj = cj + half;
-        if (gi < 0 || gi >= w || gj < 0 || gj >= w) continue;
-        const g = gtArr[gi * w + gj];
-        if (g === -99) continue;
-        const perim = ci === i0 || ci === i0 + bw - 1 || cj === j0 || cj === j0 + bd - 1;
-        for (let k = g; k < g + bh; k++) {
-          const [x, y, z] = cellAt(s, ci, cj, k);
-          let m = wallMat;
-          if (k === g + bh - 1) m = MAT.ROOF;
-          else if (perim && k > g && hash3(x, y, z, seed ^ 0xDA55) < 0.4) m = MAT.WINDOW;
-          setCell(x, y, z, m);
-        }
-      }
-    }
-  }
-
-  // --- cities + lights (step 3) ---------------------------------------------
+  const flyers = [];          // shipyard low-orbit crafts  // --- cities + lights (step 3) ----------------------------------------------
   function genCity(s) {
-    const w = clamp(Math.round(Math.sqrt(budgetPer * 1.7)), 8, 40);
+    const w = clamp(Math.round(Math.sqrt(budgetPer * 1.7)), 8, 36);
     const half = w >> 1;
-    const gtArr = new Int16Array(w * w);
-    for (let i = -half; i < half; i++)
-      for (let j = -half; j < half; j++)
-        gtArr[(i + half) * w + (j + half)] = groundTop(s, i, j);
+    const cap = budgetPer * 1.15;
     let used = 0;
     outer:
     for (let i = -half; i < half; i++) {
       for (let j = -half; j < half; j++) {
-        const g = gtArr[(i + half) * w + (j + half)];
-        if (g === -99) continue;
-        if (used >= budgetPer * 1.15) break outer;
-        if (i % 5 === 0 || j % 5 === 0) {           // street grid
-          const [x, y, z] = cellAt(s, i, j, g);
-          setCell(x, y, z, MAT.ROAD);
-          continue;
-        }
+        if (used >= cap) break outer;
+        if (i % 5 === 0 || j % 5 === 0) continue;           // street cells
         if (hash01(i * 131 + s.id * 17, j * 197, seed) < 0.30) continue;   // lot gaps
-        const bw = 2 + Math.floor(hash01(i, j, seed ^ 5) * 2.5);
-        const bd = 2 + Math.floor(hash01(i, j, seed ^ 9) * 2.5);
+        const bw = 1.7 + hash01(i, j, seed ^ 5) * 1.5;
+        const bd = 1.7 + hash01(i, j, seed ^ 9) * 1.5;
         const centerBoost = 1 - Math.min(1, Math.hypot(i, j) / (w * 0.55));
-        const bh = 3 + Math.floor((2 + hash01(i, j, seed ^ 11) * 9) * (0.35 + centerBoost) * HSZ);
-        const wallMat = [MAT.WALL, MAT.WALL2, MAT.WALL3][Math.floor(hash01(i, j, seed ^ 13) * 3) % 3];
-        towerAt(s, i, j, Math.min(bw, w - 1 - i), Math.min(bd, w - 1 - j), bh, wallMat, gtArr, w, half);
+        const bh = (2.5 + hash01(i, j, seed ^ 11) * 9 * (0.35 + centerBoost)) * HSZ;
+        const gk = groundK(s, i, j);
+        const th = hash01(i, j, seed ^ 13);
+        const col = th < 0.45 ? 'wall' : th < 0.75 ? 'wall2' : 'wall3';
+        addPart(s, i, j, gk - 0.7 + (bh + 0.9) / 2, 'box', bw, bh + 0.9, bd,
+          hash01(i, j, seed ^ 23) < 0.72 ? 'win' : 'plain', col);
+        if (bh > 7 && hash01(i, j, seed ^ 17) < 0.3) {      // antenna + beacon
+          addPart(s, i, j, gk + bh + 1.2, 'box', 0.16, 2.4, 0.16, 'plain', 'metal');
+          addPart(s, i, j, gk + bh + 2.6, 'box', 0.34, 0.34, 0.34, 'win', 'wall');
+        }
         used += bw * bd;
+      }
+    }
+    // street grid: thin dark ribbons following the terrain
+    for (let li = -half; li < half; li++) {
+      if (((li % 5) + 5) % 5 !== 0) continue;
+      for (let t = -half; t < half; t += 8) {
+        const len = Math.min(8, half - t);
+        const jc = t + len / 2;
+        addPart(s, li, jc, groundK(s, li, jc) - 0.08, 'box', 1.25, 0.3, len, 'plain', 'road');
+        addPart(s, jc, li, groundK(s, jc, li) - 0.08, 'box', len, 0.3, 1.25, 'plain', 'road');
       }
     }
     clusters.push({ s, half, kind: 'city' });
   }
   function genSolar(s) {
-    const w = clamp(Math.round(Math.sqrt(budgetPer * 1.3)), 6, 34);
+    const w = clamp(Math.round(Math.sqrt(budgetPer * 1.3)), 8, 26);
     const half = w >> 1;
-    let used = 0;
-    for (let i = -half; i < half; i++) {
-      for (let j = -half; j < half; j++) {
-        if (used >= budgetPer * 1.1) return;
-        const g = groundTop(s, i, j);
-        if (g === -99) continue;
+    let n = 0;
+    for (let i = -half; i < half && n < 130; i++) {
+      for (let j = -half; j < half && n < 130; j++) {
         if ((((i + 64) >> 1) + ((j + 64) >> 1)) % 2 !== 0) continue;   // panel rows
-        const [x, y, z] = cellAt(s, i, j, g);
-        setCell(x, y, z, MAT.PANEL);
-        used++;
+        addPart(s, i, j, groundK(s, i, j) + 0.3, 'box', 1.7, 0.14, 2.3, 'panel', 'panel', 0.5);
+        n++;
       }
     }
   }
   function genReactor(s) {
-    for (let i = -5; i <= 5; i++) for (let j = -5; j <= 5; j++) {
-      const d = Math.hypot(i, j);
-      if (d > 5) continue;
-      const g = groundTop(s, i, j);
-      if (g === -99) continue;
-      const [px, py, pz] = cellAt(s, i, j, g);
-      setCell(px, py, pz, MAT.CONCRETE);
-      if (d > 3.4) {                                        // containment ring
-        for (let k = 1; k <= 2; k++) { const [x, y, z] = cellAt(s, i, j, g + k); setCell(x, y, z, MAT.WALL2); }
-      } else if (d <= 2.4) {                               // glowing core
-        for (let k = 1; k <= 4; k++) { const [x, y, z] = cellAt(s, i, j, g + k); setCell(x, y, z, MAT.CORE); }
-        const [cx2, cy2, cz2] = cellAt(s, i, j, g + 5); setCell(cx2, cy2, cz2, MAT.ROOF);
-      }
-    }
-    for (const [ti, tj] of [[4, 4], [-4, 4], [4, -4], [-4, -4]]) {   // coolant tanks
-      const g = groundTop(s, ti, tj);
-      if (g === -99) continue;
-      for (let k = 1; k <= 2; k++) { const [x, y, z] = cellAt(s, ti, tj, g + k); setCell(x, y, z, MAT.METAL); }
+    const g0 = groundK(s, 0, 0);
+    addPart(s, 0, 0, g0 - 0.12, 'cyl', 11.5, 0.55, 11.5, 'plain', 'concrete');   // pad
+    addPart(s, 0, 0, g0 + 1.7, 'tor', 8.6, 8.6, 8.6, 'plain', 'metal');          // containment ring
+    addPart(s, 0, 0, g0 + 2.5, 'sph', 3.4, 3.4, 3.4, 'glow', 'core');            // glowing core
+    for (const [ti, tj] of [[4.2, 4.2], [-4.2, 4.2], [4.2, -4.2], [-4.2, -4.2]]) {   // coolant tanks
+      addPart(s, ti, tj, groundK(s, ti, tj) + 1.1, 'cyl', 1.9, 2.8, 1.9, 'plain', 'metal');
     }
   }
   function genShipyard(s) {
-    for (let i = -6; i <= 6; i++) for (let j = -4; j <= 4; j++) {
-      const g = groundTop(s, i, j);
-      if (g === -99) continue;
-      const [x, y, z] = cellAt(s, i, j, g);
-      setCell(x, y, z, MAT.CONCRETE);
-    }
-    // gantry crane: legs rise from each corner's own ground to a common beam
+    const g0 = groundK(s, 0, 0);
+    addPart(s, 0, 0, g0 - 0.15, 'box', 13, 0.6, 9.5, 'plain', 'concrete');       // platform
+    const corners = [[-5.5, -3.8], [5.5, -3.8], [-5.5, 3.8], [5.5, 3.8]];
     let beam = -99;
-    for (const [di, dj] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-      const g = groundTop(s, -6 + di, -4 + dj);
-      if (g > beam) beam = g;
+    for (const [ci, cj] of corners) beam = Math.max(beam, groundK(s, ci, cj));
+    beam += 7.5;
+    for (const [ci, cj] of corners) {                                            // gantry legs
+      const g = groundK(s, ci, cj);
+      addPart(s, ci, cj, (g + beam) / 2 - 0.2, 'box', 0.55, beam - g + 0.8, 0.55, 'plain', 'metal');
     }
-    if (beam > -99) {
-      for (const [di, dj] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-        const g = groundTop(s, -6 + di, -4 + dj);
-        if (g === -99) continue;
-        for (let k = g; k <= beam + 8; k++) { const [x, y, z] = cellAt(s, -6 + di, -4 + dj, k); setCell(x, y, z, MAT.METAL); }
-      }
-      for (let j = -3; j <= 2; j++) { const [x, y, z] = cellAt(s, -5, j, beam + 9); setCell(x, y, z, MAT.METAL); }
+    addPart(s, 0, 0, beam + 0.35, 'box', 12.2, 0.6, 0.6, 'plain', 'metal');      // gantry beams
+    addPart(s, 0, 0, beam + 0.35, 'box', 0.6, 0.6, 8.8, 'plain', 'metal');
+    for (let k2 = 0; k2 < 3; k2++) {                                             // parked hulls
+      addPart(s, -2.6 + k2 * 2.6, 0.6, g0 + 0.95, 'box', 2.0, 1.5, 5.6, 'plain', k2 === 1 ? 'dark' : 'metal');
     }
-    // parked hulls resting on the platform
-    for (let i = 1; i <= 3; i++) for (let j = -2; j <= 3; j++) {
-      const g = groundTop(s, i, j);
-      if (g === -99) continue;
-      for (let k = 1; k <= 2; k++) { const [x, y, z] = cellAt(s, i, j, g + k); setCell(x, y, z, i === 2 ? MAT.DARKMETAL : MAT.METAL); }
-    }
-    shipyardSites.push(s);
   }
   function genLab(s) {
-    for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) {
-      if (Math.hypot(i, j) > 3.6) continue;
-      const g = groundTop(s, i, j);
-      if (g === -99) continue;
-      for (let k = 0; k <= 3; k++) {
-        const [x, y, z] = cellAt(s, i, j, g + k);
-        let m = MAT.STONEW;
-        if (k === 2 && hash3(x, y, z, seed ^ 0xA8B5) < 0.45) m = MAT.WINDOW;
-        setCell(x, y, z, m);
-      }
-    }
-    const g0 = groundTop(s, 0, 0);
-    if (g0 === -99) return;
-    for (let k = 0; k <= 2; k++) {                       // dome, seated on the building
-      const rr = [3.1, 2.3, 1.2][k];
-      for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) {
-        if (Math.hypot(i, j) > rr) continue;
-        const g = groundTop(s, i, j);
-        if (g === -99) continue;
-        const [x, y, z] = cellAt(s, i, j, g + 4 + k); setCell(x, y, z, MAT.STONEW);
-      }
-    }
-    for (let k = 7; k <= 9; k++) { const [x, y, z] = cellAt(s, 0, 0, g0 + k); setCell(x, y, z, MAT.METAL); }
-    const [tx, ty, tz] = cellAt(s, 0, 0, g0 + 10); setCell(tx, ty, tz, MAT.WINDOW);
-    const [bx, by, bz] = cellAt(s, 0, 0, g0 + 8);
-    bolts.push({ x: bx, y: by, z: bz, nx: s.dx, ny: s.dy, nz: s.dz });
+    const g0 = groundK(s, 0, 0);
+    addPart(s, 0, 0, g0 + 1.3, 'cyl', 7, 3.6, 7, 'plain', 'stone');              // base hall
+    addPart(s, 0, 0, g0 + 2.5, 'sph', 6.6, 6.6, 6.6, 'plain', 'dome');           // dome
+    addPart(s, 0, 0, g0 + 8.0, 'cyl', 0.3, 5.2, 0.3, 'plain', 'metal');          // mast
+    addPart(s, 0, 0, g0 + 10.8, 'box', 0.55, 0.55, 0.55, 'win', 'wall');         // tip light
+    bolts.push({
+      x: s.A[0] + s.ux * (g0 + 9.6), y: s.A[1] + s.uy * (g0 + 9.6), z: s.A[2] + s.uz * (g0 + 9.6),
+      nx: s.dx, ny: s.dy, nz: s.dz
+    });
   }
   function genDefense(s) {
-    for (let k = 0; k <= 3; k++) {
-      const rr = [3.2, 2.6, 1.8, 0.9][k];
-      for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) {
-        if (Math.hypot(i, j) > rr) continue;
-        const g = groundTop(s, i, j);
-        if (g === -99) continue;
-        const [x, y, z] = cellAt(s, i, j, g + k);
-        setCell(x, y, z, hash3(x, y, z, seed ^ 0xDEF5) < 0.3 ? MAT.WALL3 : MAT.WALL2);
-      }
+    const g0 = groundK(s, 0, 0);
+    addPart(s, 0, 0, g0 + 0.35, 'cyl', 6.4, 1.5, 6.4, 'plain', 'wall2');         // bunker tiers
+    addPart(s, 0, 0, g0 + 1.65, 'cyl', 4.8, 1.2, 4.8, 'plain', 'wall2');
+    addPart(s, 0, 0, g0 + 2.75, 'cyl', 1.8, 1.1, 1.8, 'plain', 'dark');          // turret
+    addPart(s, 0, 1.5, g0 + 2.9, 'box', 0.3, 0.3, 3.0, 'plain', 'dark');         // barrel
+    const gr = groundK(s, -2.2, 2.2);                                            // radar mast
+    addPart(s, -2.2, 2.2, gr + 3.1, 'cyl', 0.26, 7, 0.26, 'plain', 'metal');
+    addPart(s, -2.2, 2.2, gr + 6.9, 'box', 1.7, 0.6, 0.35, 'plain', 'stone');
+    for (let b2 = 0; b2 < 3; b2++) {                                             // gun battery
+      const bi = 1.6 + b2 * 1.4;
+      const bh2 = 1.3 + b2 * 0.9;
+      addPart(s, bi, 0, groundK(s, bi, 0) - 0.3 + bh2 / 2, 'box', 1.6, bh2 + 0.6, 1.6, 'plain', 'wall2');
     }
-    for (let i = 1; i <= 4; i++) {                       // stepped gun battery, grounded
-      const g = groundTop(s, i, 0);
-      if (g === -99) continue;
-      for (let k = g; k <= g + 1 + i; k++) {
-        const [x, y, z] = cellAt(s, i, 0, k);
-        setCell(x, y, z, i >= 3 ? MAT.DARKMETAL : MAT.WALL2);
-      }
-    }
-    const g0 = groundTop(s, 0, 0);
-    if (g0 !== -99) { const [x, y, z] = cellAt(s, 0, 0, g0 + 4); setCell(x, y, z, MAT.METAL); }               // turret
-    const gm = groundTop(s, -2, 2);
-    if (gm !== -99) {                                     // radar mast + head, grounded
-      for (let k = gm; k <= gm + 7; k++) { const [x, y, z] = cellAt(s, -2, 2, k); setCell(x, y, z, MAT.METAL); }
-      for (const [di, dj] of [[0, 0], [1, 0], [0, 1], [1, 1]]) { const [x, y, z] = cellAt(s, -2 + di, 2 + dj, gm + 8); setCell(x, y, z, MAT.STONEW); }
-    }
-  }
-
-  // --- landmarks (step 6) ----------------------------------------------------
+  }  // --- landmark generators ------------------------------------------------------
   function genFactory(s) {
     const nb = 3 + Math.floor(rng() * 3);
-    const chimneys = [];
     for (let b = 0; b < nb; b++) {
-      const oi = Math.floor(rng() * 9) - 4, oj = Math.floor(rng() * 9) - 4;
-      const bw = 3 + Math.floor(rng() * 4), bd = 3 + Math.floor(rng() * 4);
-      const bh = 3 + Math.floor(rng() * 4 * HSZ);
-      const wallMat = rng() < 0.5 ? MAT.DARKMETAL : MAT.WALL3;
-      for (let ci = oi; ci < oi + bw; ci++) for (let cj = oj; cj < oj + bd; cj++) {
-        const g = groundTop(s, ci, cj);
-        if (g === -99) continue;
-        for (let k = 0; k < bh; k++) {
-          const [x, y, z] = cellAt(s, ci, cj, g + k);
-          let m = wallMat;
-          if (k === bh - 1) m = MAT.ROOF;
-          else if (hash3(x, y, z, seed ^ 0xFAC5) < 0.22) m = MAT.WINDOW;
-          setCell(x, y, z, m);
-        }
+      const oi = rng() * 9 - 4.5, oj = rng() * 9 - 4.5;
+      const bw = 2.6 + rng() * 3.2, bd = 2.6 + rng() * 3.2;
+      const bh = 2.6 + rng() * 3.6 * HSZ;
+      addPart(s, oi, oj, groundK(s, oi, oj) - 0.4 + (bh + 0.8) / 2, 'box', bw, bh + 0.8, bd,
+        'plain', rng() < 0.5 ? 'dark' : 'wall3');
+      if (b < nb - 1 || rng() < 0.7) {                                          // chimney
+        const ci = oi + (rng() - 0.5) * bw * 0.6, cj = oj + (rng() - 0.5) * bd * 0.6;
+        const g2 = groundK(s, ci, cj);
+        const ch = (6 + Math.floor(rng() * 5)) * HSZ;
+        addPart(s, ci, cj, g2 - 0.3 + (ch + 1) / 2, 'cyl', 1.15, ch + 1, 1.15, 'plain', 'chimney');
+        const tk = g2 + ch + 0.8;
+        smokeStacks.push({
+          x: s.A[0] + s.rx * ci + s.fx * cj + s.ux * tk,
+          y: s.A[1] + s.ry * ci + s.fy * cj + s.uy * tk,
+          z: s.A[2] + s.rz * ci + s.fz * cj + s.uz * tk,
+          nx: s.dx, ny: s.dy, nz: s.dz
+        });
       }
-      if (b < nb - 1 || rng() < 0.7) chimneys.push([oi + Math.floor(rng() * bw), oj + Math.floor(rng() * bd)]);
-    }
-    for (const [ci, cj] of chimneys) {
-      const g = groundTop(s, ci, cj);
-      if (g === -99) continue;
-      const ch = Math.round((7 + Math.floor(rng() * 5)) * HSZ);
-      for (let k = 0; k < ch; k++) { const [x, y, z] = cellAt(s, ci, cj, g + k); setCell(x, y, z, MAT.CHIMNEY); }
-      const [tx2, ty2, tz2] = cellAt(s, ci, cj, g + ch);
-      smokeStacks.push({ x: tx2, y: ty2, z: tz2, nx: s.dx, ny: s.dy, nz: s.dz });
     }
     clusters.push({ s, half: 6, kind: 'factory' });
   }
   function genPalace(s) {
-    for (let i = -8; i <= 8; i++) for (let j = -8; j <= 8; j++) {
-      const g = groundTop(s, i, j);
-      if (g === -99) continue;
-      const [x, y, z] = cellAt(s, i, j, g);
-      setCell(x, y, z, (Math.abs(i) === 8 || Math.abs(j) === 8) ? MAT.ROAD : MAT.STONEW);
+    const g0 = groundK(s, 0, 0);
+    addPart(s, 0, 0, g0 - 0.12, 'cyl', 17, 0.5, 17, 'plain', 'stone');          // plaza
+    const sizes = [13, 9.5, 6, 2.4];
+    const hs = [2.8, 2.6, 2.4, 2.2].map(v => v * HSZ);
+    let base = g0;
+    for (let ti = 0; ti < 4; ti++) {                                             // tiered ziggurat
+      const sz = sizes[ti], h2 = hs[ti];
+      addPart(s, 0, 0, base + h2 / 2, 'box', sz, h2, sz, 'win', 'stone');
+      addPart(s, 0, 0, base + 0.18, 'box', sz + 0.5, 0.36, sz + 0.5, 'plain', 'gold');
+      base += h2;
     }
-    // tiered ziggurat: tier 1 grows from each column's own ground up to level 6,
-    // higher tiers stack on it — nothing floats, even on slopes.
-    const tiers = [[7, 6], [5, 12], [3, 17], [1, 21]].map(t => [t[0], Math.round(t[1] * HSZ)]);
-    for (let ti = 1; ti < tiers.length; ti++)                 // keep tiers strictly rising
-      tiers[ti][1] = Math.max(tiers[ti][1], tiers[ti - 1][1] + 2);
-    for (let ti = 0; ti < tiers.length; ti++) {
-      const size = tiers[ti][0], k1 = tiers[ti][1];
-      const k0 = ti === 0 ? 0 : tiers[ti - 1][1] + 1;
-      const h2 = size >> 1;
-      for (let i = -h2; i <= h2; i++) for (let j = -h2; j <= h2; j++) {
-        const perim = Math.abs(i) === h2 || Math.abs(j) === h2;
-        let kStart = k0;
-        if (ti === 0) {
-          const g = groundTop(s, i, j);
-          if (g === -99) continue;
-          kStart = Math.min(k0, g);
-        }
-        for (let k = kStart; k <= k1; k++) {
-          const [x, y, z] = cellAt(s, i, j, k);
-          let m = (k % 6 === 5) ? MAT.GOLD : MAT.STONEW;
-          if (perim && k % 2 === 1 && k > kStart) m = MAT.WINDOW;
-          setCell(x, y, z, m);
-        }
-      }
+    addPart(s, 0, 0, base + 0.55, 'sph', 1.1, 1.1, 1.1, 'glow', 'core');        // beacon
+    for (const [hi, hj] of [[5.2, 5.2], [-5.2, 5.2], [5.2, -5.2], [-5.2, -5.2]]) {   // corner halls
+      addPart(s, hi, hj, groundK(s, hi, hj) - 0.4 + 2.3, 'box', 4.4, 4.6, 4.4, 'win', 'stone');
     }
-    const [bx, by, bz] = cellAt(s, 0, 0, tiers[3][1]); setCell(bx, by, bz, MAT.WINDOW);   // beacon
-    for (const [hi, hj] of [[5, 5], [-5, 5], [5, -5], [-5, -5]]) {               // corner halls
-      for (let i = hi - 2; i <= hi + 2; i++) for (let j = hj - 2; j <= hj + 2; j++) {
-        const g = groundTop(s, i, j);
-        if (g === -99) continue;
-        for (let k = 0; k <= 4; k++) {
-          const [x, y, z] = cellAt(s, i, j, g + k);
-          let m = MAT.STONEW;
-          if (k === 4) m = (Math.abs(i - hi) === 2 || Math.abs(j - hj) === 2) ? MAT.GOLD : MAT.ROOF;
-          else if (k === 2 && hash3(x, y, z, seed ^ 0xDA15) < 0.5) m = MAT.WINDOW;
-          setCell(x, y, z, m);
-        }
-      }
-    }
-    for (let a = 0; a < 8; a++) {                                                  // ring spires
-      const ang = a * TAU / 8, ri = Math.round(Math.cos(ang) * 7), rj = Math.round(Math.sin(ang) * 7);
-      const g = groundTop(s, ri, rj);
-      if (g === -99) continue;
-      for (let k = 0; k <= 5; k++) {
-        const [x, y, z] = cellAt(s, ri, rj, g + k);
-        setCell(x, y, z, k === 5 ? MAT.GOLD : (k === 3 ? MAT.WINDOW : MAT.STONEW));
-      }
+    for (let a = 0; a < 8; a++) {                                               // ring spires
+      const ang = (a + 0.5) * TAU / 8;
+      const ri = Math.cos(ang) * 7.2, rj = Math.sin(ang) * 7.2;
+      const g = groundK(s, ri, rj);
+      addPart(s, ri, rj, g - 0.3 + 2.4, 'cone', 1.7, 5.4, 1.7, 'plain', 'stone');
+      addPart(s, ri, rj, g + 5.3, 'sph', 0.42, 0.42, 0.42, 'glow', 'core');
     }
   }
   function genMountain(s) {
-    const rr0 = 5 + rng() * 6, hh = (9 + rng() * 11) * HSZ;
-    const t = temp01At(Math.round(s.dx * R), Math.round(s.dy * R), Math.round(s.dz * R));
-    for (let i = -Math.ceil(rr0); i <= Math.ceil(rr0); i++) {
-      for (let j = -Math.ceil(rr0); j <= Math.ceil(rr0); j++) {
-        const d = Math.hypot(i, j);
-        if (d > rr0) continue;
-        const g = groundTop(s, i, j);
-        if (g === -99) continue;
-        const colH = Math.max(1, Math.round(hh * (1 - d / rr0) * (1 + 0.15 * Math.sin(i * 1.7 + j * 2.3 + s.id))));
-        for (let k = -2; k < colH; k++) {
-          const [x, y, z] = cellAt(s, i, j, g + k);
-          const snowy = k > colH * 0.65 || (t < 0.12 && k > colH * 0.35);
-          setCell(x, y, z, snowy ? MAT.SNOW : MAT.ROCK);
-        }
+    const t = tempRaw(s.dx, s.dy, s.dz);
+    const nPk = 2 + Math.floor(rng() * 3);
+    for (let p = 0; p < nPk; p++) {
+      const oi = (rng() - 0.5) * 9, oj = (rng() - 0.5) * 9;
+      const rr = 2.6 + rng() * 3.6;
+      const hh = (8 + rng() * 10) * HSZ;
+      const g = groundK(s, oi, oj);
+      addPart(s, oi, oj, g - 1.2 + (hh + 2.4) / 2, 'cone', rr * 2, hh + 2.4, rr * 2, 'plain', 'rock');
+      if (hh > 9 || t < 0.15) {                                                 // snow cap
+        const capH = hh * 0.42 + 0.3;
+        const capD = 2 * rr * (hh * 0.42) / (hh + 2.4) * 1.1 + 0.4;
+        addPart(s, oi, oj, g - 1.2 + hh + 2.4 - capH / 2 + 0.15, 'cone', capD, capH, capD, 'plain', 'snow');
       }
     }
   }
   function genShieldSpire(s, big) {
-    const rr = big ? 1.6 : 0.8;                       // 3×3-ish or plus-shaped footprint
-    const hgt = Math.round((big ? 16 + Math.floor(rng() * 7) : 10 + Math.floor(rng() * 5)) * HSZ);
-    for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) {
-      if (Math.hypot(i, j) > rr + 0.45) continue;
-      const g = groundTop(s, i, j);
-      if (g === -99) continue;
-      for (let k = 0; k < hgt; k++) {
-        const [x, y, z] = cellAt(s, i, j, g + k);
-        let m = MAT.METAL;
-        if (k % 5 === 4) m = MAT.GOLD;
-        if (k === hgt - 1) m = MAT.WINDOW;
-        setCell(x, y, z, m);
-      }
+    const h = Math.round((big ? 15 + Math.floor(rng() * 7) : 9 + Math.floor(rng() * 5)) * HSZ);
+    const wd = big ? 2.4 : 1.5;
+    const g0 = groundK(s, 0, 0);
+    addPart(s, 0, 0, g0 - 0.6 + (h + 1.2) / 2, 'box', wd, h + 1.2, wd, 'plain', 'metal');
+    for (let b2 = 1; b2 <= 3; b2++) {                                           // gold bands
+      addPart(s, 0, 0, g0 + h * b2 / 4, 'box', wd + 0.55, 0.5, wd + 0.55, 'plain', 'gold');
     }
-  }
-
-  // ============================ GENERATOR ORDER =============================
+    addPart(s, 0, 0, g0 + h + 1.0, 'box', 0.95, 0.95, 0.95, 'win', 'wall');    // lit tip
+  }  // ============================ GENERATOR ORDER =============================
   // 1) terrain (filled in slabs by the caller) → 2) rivers → 3) cities+lights
   // → 4) fleet → 5) satellites → 6) landmarks.  Fixed order = same planet.
 
@@ -791,7 +713,6 @@ async function buildWorld(P, createNoise2D, onProgress) {
     o.Px = cn; o.Py = 0; o.Pz = sn;                            // orbit-plane basis U
     o.Qx = -sn * ci; o.Qy = si; o.Qz = cn * ci;                // orbit-plane basis V
   }
-
   // 6) landmarks, in spec order: factories → palace → labs → shipyards →
   // mountains → small shield → large shield.
   function stepLandmarks() {
@@ -845,187 +766,41 @@ async function buildWorld(P, createNoise2D, onProgress) {
         r: R * (0.30 + rng() * 0.15), kind: 'large', phase: rng() * TAU });
     }
   }
-
-  // --- mesher: one mesh per chunk per bucket, exposed faces only ------------
-  const CHUNK = 64;
-  const FACES = [
-    { n: [1, 0, 0],  o: [1, 0, 0], c: [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]], sh: 0.82 },
-    { n: [-1, 0, 0], o: [-1, 0, 0], c: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], sh: 0.82 },
-    { n: [0, 1, 0],  o: [0, 1, 0], c: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], sh: 1.0 },
-    { n: [0, -1, 0], o: [0, -1, 0], c: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], sh: 0.52 },
-    { n: [0, 0, 1],  o: [0, 0, 1], c: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], sh: 0.72 },
-    { n: [0, 0, -1], o: [0, 0, -1], c: [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]], sh: 0.72 }
-  ];
-  const QUAD = [0, 1, 2, 0, 2, 3];
-  async function meshWorld() {
-    const nc = Math.ceil(D / CHUNK);
-    const chunks = new Map();
-    let faces = 0;
-    function bucket(x, y, z) {
-      const cx = Math.floor((x + C) / CHUNK), cy = Math.floor((y + C) / CHUNK), cz = Math.floor((z + C) / CHUNK);
-      const key = cx + cy * nc + cz * nc * nc;
-      let b = chunks.get(key);
-      if (!b) {
-        b = { cx, cy, cz, center: [cx * CHUNK - C + CHUNK / 2, cy * CHUNK - C + CHUNK / 2, cz * CHUNK - C + CHUNK / 2],
-          radius: CHUNK * 0.9 + 2, opq: null, wat: null, ga: null, gb: null };
-        chunks.set(key, b);
-      }
-      return b;
-    }
-    let meshed = 0;
-    for (let x = -C; x < C; x++) {
-      for (let y = -C; y < C; y++) {
-        for (let z = -C; z < C; z++) {
-          const m = vox[vIdx(x, y, z)];
-          if (m === MAT.AIR) continue;
-          const pal = PALETTE.get(m);
-          if (!pal) continue;
-          const flag = pal[3];
-          const v = 0.94 + 0.10 * hash3(x, y, z, seed ^ 0xBEEF);
-          const b = bucket(x, y, z);
-          for (let fi = 0; fi < 6; fi++) {
-            const f = FACES[fi];
-            const nx = x + f.o[0], ny = y + f.o[1], nz = z + f.o[2];
-            const nm = inB(nx, ny, nz) ? vox[vIdx(nx, ny, nz)] : MAT.AIR;
-            let emit;
-            if (flag === FLAG.WATER) emit = nm === MAT.AIR;
-            else emit = nm === MAT.AIR || nm === MAT.WATER;
-            if (!emit) continue;
-            // choose destination bucket by material flag
-            const dest = flag === FLAG.WATER ? 'wat' : flag === FLAG.GLOWA ? 'ga' : flag === FLAG.GLOWB ? 'gb' : 'opq';
-            let arr = b[dest];
-            if (!arr) { arr = { p: [], n: [], c: [] }; b[dest] = arr; }
-            const p = arr.p, nn = arr.n, cc = arr.c;
-            const wx = x - 0.5, wy = y - 0.5, wz = z - 0.5;   // world = grid − 0.5
-            const shade = f.sh * v;
-            const r0 = pal[0] / 255 * shade, g0 = pal[1] / 255 * shade, b0 = pal[2] / 255 * shade;
-            for (let qi = 0; qi < 6; qi++) {
-              const cn = f.c[QUAD[qi]];
-              p.push(wx + cn[0], wy + cn[1], wz + cn[2]);
-              nn.push(f.n[0], f.n[1], f.n[2]);
-              cc.push(r0, g0, b0);
-            }
-            faces++;
-          }
-        }
-      }
-      if (onProgress && ++meshed % 8 === 0) await onProgress(0.90 + 0.09 * meshed / D, 'meshing chunks');
-    }
-    const out = [];
-    for (const b of chunks.values()) out.push(b);
-    return { chunks: out, faces, triangles: faces * 2 };
-  }
-
-  // --- run --------------------------------------------------------------------
+  // --- run -----------------------------------------------------------------------
   const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-  const slabW = Math.max(8, Math.ceil(D / 24));
-  const nSlabs = Math.ceil(D / slabW);
-  let slabDone = 0;
-  for (let x0 = -C; x0 < C; x0 += slabW) {
-    fillSlab(x0, Math.min(x0 + slabW, C));
-    if (onProgress) await onProgress(0.02 + 0.70 * (++slabDone / nSlabs), 'shaping terrain');
-  }
-  if (onProgress) await onProgress(0.74, 'carving rivers');
+  if (onProgress) await onProgress(0.02, 'shaping terrain');
+  const ter = buildTerrain();
+  if (onProgress) await onProgress(0.52, 'filling oceans');
+  const oc = buildOcean();
+  if (onProgress) await onProgress(0.60, 'carving rivers');
+  carveRivers();
+  paintRivers(ter);
+  if (onProgress) await onProgress(0.66, 'placing cities and lights');
   stepRiversCities();
-  if (onProgress) await onProgress(0.80, 'placing cities and lights');
+  if (onProgress) await onProgress(0.80, 'assigning orbits');
   stepFleetSatellites();
-  if (onProgress) await onProgress(0.85, 'assigning orbits');
+  if (onProgress) await onProgress(0.86, 'raising landmarks');
   stepLandmarks();
-  if (onProgress) await onProgress(0.90, 'raising landmarks');
-  if (onProgress) await onProgress(0.905, 'welding structures');
-  // Connectivity pass: the radial site frames digitise onto the grid, so the
-  // odd structure voxel lands 26-connected but not 6-connected to the body.
-  // Bridge every such gap with a single voxel (flood seeded from the y <= 1
-  // half) until every solid voxel is 6-connected — zero floating voxels at any
-  // size, seed or structure mix, without ever deleting a building.
-  {
-    const seen = new Uint8Array(vox.length);
-    const stack = [];
-    const push = (x, y, z) => { stack.push(x, y, z); };
-    for (let y = -C; y <= 1; y++)
-      for (let x = -C; x < C; x++)
-        for (let z = -C; z < C; z++) {
-          const id = vIdx(x, y, z);
-          if (vox[id] && !seen[id]) { seen[id] = 1; push(x, y, z); }
-        }
-    const N6 = [1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1];
-    const flood = () => {
-      while (stack.length) {
-        const z = stack.pop(), y = stack.pop(), x = stack.pop();
-        for (let d = 0; d < 18; d += 3) {
-          const nx = x + N6[d], ny = y + N6[d + 1], nz = z + N6[d + 2];
-          if (nx < -C || nx >= C || ny < -C || ny >= C || nz < -C || nz >= C) continue;
-          const id = vIdx(nx, ny, nz);
-          if (vox[id] && !seen[id]) { seen[id] = 1; push(nx, ny, nz); }
-        }
-      }
-    };
-    flood();
-    // decode id → coords
-    const Dd = D, Cc = C;
-    const dec = (id) => {
-      const z = (id % Dd) - Cc;
-      const t = (id - (id % Dd)) / Dd;          // (x+C)*D + (y+C)
-      const y = (t % Dd) - Cc;
-      const x = Math.floor(t / Dd) - Cc;
-      return [x, y, z];
-    };
-    for (let pass = 0; pass < 64; pass++) {
-      let bridged = 0;
-      for (let id = 0; id < vox.length; id++) {
-        if (!vox[id] || seen[id]) continue;
-        const [x, y, z] = dec(id);
-        // look for a reached solid voxel in the 26-neighbourhood
-        let done = false;
-        for (let a = -1; a <= 1 && !done; a++) for (let b = -1; b <= 1 && !done; b++) for (let c = -1; c <= 1 && !done; c++) {
-          if (!a && !b && !c) continue;
-          const nx = x + a, ny = y + b, nz = z + c;
-          if (nx < -C || nx >= C || ny < -C || ny >= C || nz < -C || nz >= C) continue;
-          const nid = vIdx(nx, ny, nz);
-          if (!vox[nid] || !seen[nid]) continue;
-          // bridge the gap: fill air cells on a face-path from here to it
-          const m = vox[id];
-          let cx = x, cy = y, cz = z;
-          // walk face-adjacent toward the reached voxel, one axis at a time
-          const axes = [];
-          if (a) axes.push([a, 0, 0]); if (b) axes.push([0, b, 0]); if (c) axes.push([0, 0, c]);
-          for (const [ex, ey, ez] of axes) {
-            const mx = cx + ex, my = cy + ey, mz = cz + ez;
-            if (mx < -C || mx >= C || my < -C || my >= C || mz < -C || mz >= C) continue;
-            const mid = vIdx(mx, my, mz);
-            if (!vox[mid]) { setCell(mx, my, mz, m); seen[mid] = 1; push(mx, my, mz); }
-            cx = mx; cy = my; cz = mz;
-          }
-          bridged++; done = true;
-        }
-      }
-      if (!bridged) break;
-      flood();
-    }
-  }
-  const mesh = await meshWorld();
-  const maxTopR = Math.sqrt(maxTopR2);
+  if (onProgress) await onProgress(0.96, 'finishing');
   const stats = {
-    voxels: solidCount,
-    surface: surfaceCount,
-    structVoxels,
-    visibleFaces: mesh.faces,
-    triangles: mesh.triangles,
-    chunks: mesh.chunks.length,
+    tris: ter.tris + oc.tris + parts.length * 12,
+    parts: parts.length,
+    sites: sites.length,
+    rivers: riverCount,
     buildMs: 0
   };
   const t1 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
   stats.buildMs = Math.round(t1 - t0);
   if (onProgress) await onProgress(1, 'done');
   return {
-    P, R, D, C, vox, stats,
-    chunks: mesh.chunks,
+    P, R, stats,
+    terrain: ter, ocean: oc,
+    parts, sites,
     fleet: allOrbit, flyers, shields, smokeStacks, bolts,
-    maxTopR
+    maxTopR: Math.sqrt(maxTopR2)
   };
 }
-//</PURE-GEN>
-// ---------------------------------------------------------------------------
+//</PURE-GEN>// ---------------------------------------------------------------------------
 // THREE side — scene, sky, lights, meshes, animation. No world decisions here:
 // everything visible comes from the world bundle produced above.
 // ---------------------------------------------------------------------------
@@ -1369,85 +1144,182 @@ function deathStarCore() {
   g.setAttribute('color', new THREE.BufferAttribute(col, 3));
   return g;
 }
-// voxel-sphere moon, seeded per index, only exposed cells emitted
+// smooth seeded moon: a noise-displaced sphere with crater shading, no voxels
 function makeMoonGeo(mi) {
-  const rr = 3 + Math.floor(hash01(mi, 31, P.seed ^ 0x4D00) * 3);
-  const occ = new Set();
-  const cells = [];
-  for (let x = -rr; x <= rr; x++) for (let y = -rr; y <= rr; y++) for (let z = -rr; z <= rr; z++) {
-    if (x * x + y * y + z * z > rr * rr + rr * 0.9) continue;
-    occ.add((x + 8) + (y + 8) * 32 + (z + 8) * 1024);
-    cells.push([x, y, z]);
-  }
-  const T = newT();
+  const rr = 2.4 + hash01(mi, 31, P.seed ^ 0x4D00) * 2.4;
+  const geo = new THREE.SphereGeometry(rr, 28, 18);
+  const n = createNoise2D(mulberry32(P.seed ^ (mi * 7919 + 17)));
+  const pos = geo.attributes.position;
+  const col = new Float32Array(pos.count * 3);
   _cHex.setHex(0x9aa0a8);
-  for (const [x, y, z] of cells) {
-    const exposed =
-      !occ.has((x + 1 + 8) + (y + 8) * 32 + (z + 8) * 1024) ||
-      !occ.has((x - 1 + 8) + (y + 8) * 32 + (z + 8) * 1024) ||
-      !occ.has((x + 8) + (y + 1 + 8) * 32 + (z + 8) * 1024) ||
-      !occ.has((x + 8) + (y - 1 + 8) * 32 + (z + 8) * 1024) ||
-      !occ.has((x + 8) + (y + 8) * 32 + (z + 1 + 8) * 1024) ||
-      !occ.has((x + 8) + (y + 8) * 32 + (z - 1 + 8) * 1024);
-    if (!exposed) continue;
-    const h = hash3(x, y, z, P.seed ^ (mi * 7919 + 17));
-    const shade = (0.78 + 0.22 * h) * (h < 0.10 ? 0.72 : 1);
-    addBox(T, x, y, z, 1, 1, 1, [_cHex.r * shade, _cHex.g * shade, _cHex.b * shade], false);
+  for (let vi = 0; vi < pos.count; vi++) {
+    _v1.fromBufferAttribute(pos, vi);
+    const d = _v1.length() || 1;
+    const nx = _v1.x / d, ny = _v1.y / d, nz = _v1.z / d;
+    const bump = sphereNoise(nx, ny, nz, 3.1, n) * 0.7 + sphereNoise(nx, ny, nz, 8.3, n) * 0.3;
+    const rad = d * (1 + bump * 0.14);
+    pos.setXYZ(vi, nx * rad, ny * rad, nz * rad);
+    const hsh = hash3(Math.round(nx * 48), Math.round(ny * 48), Math.round(nz * 48), P.seed ^ (mi * 7919 + 17));
+    const shade = (0.72 + 0.28 * (0.5 + 0.5 * bump)) * (hsh < 0.12 ? 0.68 : 1);
+    col[vi * 3] = s2l(_cHex.r * shade);
+    col[vi * 3 + 1] = s2l(_cHex.g * shade);
+    col[vi * 3 + 2] = s2l(_cHex.b * shade);
   }
-  return finishT(T, false);
-}
-
-// --- shared materials ---------------------------------------------------------
-const matOpaque = new THREE.MeshLambertMaterial({ vertexColors: true });
-const matWater = new THREE.MeshLambertMaterial({
-  vertexColors: true, transparent: true, opacity: 0.78, depthWrite: false
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.computeVertexNormals();
+  return geo;
+}// --- shared materials ------------------------------------------------------------
+const STRUCT_COL = {
+  wall: 0x9aa0a8, wall2: 0x7d838c, wall3: 0x5d636d, roof: 0x3a3f47,
+  gold: 0xe6c168, stone: 0xe9e4d8, metal: 0x8f97a3, dark: 0x454b55,
+  chimney: 0x4a4640, concrete: 0x8b8f94, road: 0x33363c, panel: 0x182b63,
+  dome: 0xc9d2de, rock: 0x777a82, snow: 0xf0f4f8, core: 0xff7a30
+};
+const matTerrain = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.94, metalness: 0 });
+const matOcean = new THREE.MeshStandardMaterial({
+  vertexColors: true, transparent: true, opacity: 0.82,
+  roughness: 0.16, metalness: 0.04, depthWrite: false
 });
-const matGlowA = new THREE.MeshBasicMaterial({ vertexColors: true });   // windows: night-side glow
-// Windows are emissive only on the hemisphere facing away from the fixed sun:
-// the gate lives in-shader (world normal vs sun direction), so as the planet
-// spins, city lights switch on and off along the moving terminator.
+const matLava = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false });
+const matPlain = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.08 });
+const matPanel = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness:0.55 });
+const matGlowS = new THREE.MeshBasicMaterial({ color: 0xffffff });
+// Buildings carry procedural windows: the grid is computed in world units from
+// the instance scale, lit/unlit comes from a per-instance hash, and the day/night
+// gate (world normal vs the fixed sun) lives in-shader — so windows glow only on
+// the hemisphere facing away from the sun and switch on along the terminator.
 const uSunDir = { value: new THREE.Vector3(0.78, 0.26, -0.57) };
-matGlowA.onBeforeCompile = (sh) => {
+const matWin = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8, metalness: 0.1 });
+matWin.onBeforeCompile = (sh) => {
   sh.uniforms.uSunDir = uSunDir;
   sh.vertexShader = sh.vertexShader
-    .replace('#include <common>', '#include <common>\nvarying vec3 vWN;')
-    .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vWN = normalize(mat3(modelMatrix) * normal);');
+    .replace('#include <common>', `#include <common>
+      varying vec3 vLocal; varying vec3 vWN; varying vec3 vLN; varying vec3 vScale; varying float vSeed;`)
+    .replace('#include <begin_vertex>', `#include <begin_vertex>
+      vLocal = position; vLN = normal;
+      vWN = normalize(mat3(modelMatrix) * normal);
+      #ifdef USE_INSTANCING
+        vScale = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));
+      #else
+        vScale = vec3(1.0);
+      #endif
+      vSeed = float(gl_InstanceID) * 0.61803399 + 0.5;`);
   sh.fragmentShader = sh.fragmentShader
-    .replace('#include <common>', '#include <common>\nvarying vec3 vWN;\nuniform vec3 uSunDir;')
-    .replace('#include <color_fragment>',
-      '#include <color_fragment>\n  diffuseColor.rgb *= mix(0.14, 1.0, smoothstep(0.14, -0.12, dot(normalize(vWN), uSunDir)));');
+    .replace('#include <common>', `#include <common>
+      varying vec3 vLocal; varying vec3 vWN; varying vec3 vLN; varying vec3 vScale; varying float vSeed;
+      uniform vec3 uSunDir;
+      float whash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }`)
+    .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      {
+        float side = max(abs(vLN.x), abs(vLN.z));
+        vec2 sc = vec2(abs(vLN.x) > 0.5 ? vScale.z : vScale.x, vScale.y);
+        vec2 fc = (abs(vLN.x) > 0.5 ? vec2(vLocal.z, vLocal.y) : vec2(vLocal.x, vLocal.y)) * sc;
+        vec2 wg = fc * vec2(1.0 / 1.15, 1.0 / 1.45);
+        vec2 inC = fract(wg);
+        float isWin = step(0.24, inC.x) * step(inC.x, 0.76) * step(0.3, inC.y) * step(inC.y, 0.72);
+        float lit = step(0.52, whash(floor(wg) + vSeed));
+        float night = smoothstep(0.14, -0.12, dot(normalize(vWN), uSunDir));
+        totalEmissiveRadiance += vec3(1.0, 0.76, 0.42) * isWin * side * lit * night * 1.6;
+        diffuseColor.rgb *= mix(1.0, 0.55, isWin * side);
+      }`);
 };
-const matGlowB = new THREE.MeshBasicMaterial({ vertexColors: true });   // lava/reactor: always hot
 const matShip = new THREE.MeshLambertMaterial({ vertexColors: true });
-const matGlowShip = new THREE.MeshBasicMaterial({ vertexColors: true });
-
-// --- planet chunk meshes ------------------------------------------------------
+const matGlowShip = new THREE.MeshBasicMaterial({ vertexColors: true });// --- planet meshes: smooth terrain, ocean, lava seas -------------------------------
 function buildPlanetMeshes(world) {
-  for (const ch of world.chunks) {
-    const add = (arr, mat, cast, recv) => {
-      if (!arr || arr.p.length === 0) return;
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(arr.p, 3));
-      g.setAttribute('normal', new THREE.Float32BufferAttribute(arr.n, 3));
-      const cols = arr.c;
-      for (let i = 0; i < cols.length; i++) cols[i] = s2l(cols[i]);   // palette is sRGB
-      g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
-      g.boundingSphere = new THREE.Sphere(
-        new THREE.Vector3(ch.center[0], ch.center[1], ch.center[2]), ch.radius);
-      const m = new THREE.Mesh(g, mat);
-      m.castShadow = cast; m.receiveShadow = recv;
-      planetGroup.add(m);
-    };
-    add(ch.opq, matOpaque, true, true);
-    add(ch.wat, matWater, false, false);
-    add(ch.ga, matGlowA, false, false);
-    add(ch.gb, matGlowB, false, false);
+  const ter = world.terrain;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(ter.pos, 3));
+  const cols = ter.col;
+  for (let i = 0; i < cols.length; i++) cols[i] = s2l(cols[i]);   // palette is sRGB
+  g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  g.setIndex(new THREE.BufferAttribute(ter.idx, 1));
+  g.computeVertexNormals();
+  g.computeBoundingSphere();
+  const tm = new THREE.Mesh(g, matTerrain);
+  tm.castShadow = true; tm.receiveShadow = true;
+  planetGroup.add(tm);
+
+  const oc = world.ocean;
+  const og = new THREE.BufferGeometry();
+  og.setAttribute('position', new THREE.BufferAttribute(oc.pos, 3));
+  const ocols = oc.col;
+  for (let i = 0; i < ocols.length; i++) ocols[i] = s2l(ocols[i]);
+  og.setAttribute('color', new THREE.BufferAttribute(ocols, 3));
+  og.setIndex(new THREE.BufferAttribute(oc.idx, 1));
+  og.computeVertexNormals();
+  const om = new THREE.Mesh(og, matOcean);
+  om.renderOrder = 5;
+  planetGroup.add(om);
+
+  // lava seas: same topology, per-vertex alpha, a touch above the water line
+  const lg = new THREE.BufferGeometry();
+  lg.setAttribute('position', new THREE.BufferAttribute(oc.pos, 3));
+  const lcol = new Float32Array(oc.lavaA.length * 4);
+  for (let i = 0; i < oc.lavaA.length; i++) {
+    lcol[i * 4] = s2l(1.0); lcol[i * 4 + 1] = s2l(0.42); lcol[i * 4 + 2] = s2l(0.12);
+    lcol[i * 4 + 3] = oc.lavaA[i];
   }
+  lg.setAttribute('color', new THREE.BufferAttribute(lcol, 4));
+  lg.setIndex(new THREE.BufferAttribute(oc.idx, 1));
+  const lm = new THREE.Mesh(lg, matLava);
+  lm.scale.setScalar(1.0015);
+  lm.renderOrder = 6;
+  planetGroup.add(lm);
+
   atmo = new THREE.Mesh(new THREE.SphereGeometry(world.R * 1.16, 48, 32), atmoMat);
   scene.add(atmo);
 }
 
-// --- fleet ---------------------------------------------------------------------
+// --- structures: every part instanced into its mat+shape group -----------------------
+const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+const STRUCT_GEO = {
+  box: new THREE.BoxGeometry(1, 1, 1),
+  cyl: new THREE.CylinderGeometry(0.5, 0.5, 1, 12),
+  cone: new THREE.ConeGeometry(0.5, 1, 12),
+  sph: new THREE.SphereGeometry(0.5, 14, 10),
+  tor: new THREE.TorusGeometry(0.5, 0.13, 10, 28)
+};
+STRUCT_GEO.tor.rotateX(Math.PI / 2);        // lay flat: the hole points along site-up
+const STRUCT_MATS = { win: matWin, plain: matPlain, panel: matPanel, glow: matGlowS };
+function buildStructures(world) {
+  const groups = new Map();
+  for (const p of world.parts) {
+    const key = p.mat + ':' + p.shape;
+    let g = groups.get(key);
+    if (!g) { g = { mat: p.mat, shape: p.shape, list: [] }; groups.set(key, g); }
+    g.list.push(p);
+  }
+  for (const g of groups.values()) {
+    const im = new THREE.InstancedMesh(STRUCT_GEO[g.shape], STRUCT_MATS[g.mat], g.list.length);
+    for (let pi = 0; pi < g.list.length; pi++) {
+      const p = g.list[pi];
+      const s = world.sites[p.s];
+      _m1.makeBasis(_v1.set(s.rx, s.ry, s.rz), _v2.set(s.ux, s.uy, s.uz), _v3.set(s.fx, s.fy, s.fz));
+      _q1.setFromRotationMatrix(_m1);
+      if (p.tilt) { _q2.setFromAxisAngle(_v1.set(1, 0, 0), p.tilt); _q1.multiply(_q2); }
+      dummy.position.set(
+        s.A[0] + s.rx * p.i + s.fx * p.j + s.ux * p.k,
+        s.A[1] + s.ry * p.i + s.fy * p.j + s.uy * p.k,
+        s.A[2] + s.rz * p.i + s.fz * p.j + s.uz * p.k);
+      dummy.quaternion.copy(_q1);
+      dummy.scale.set(p.sx, p.sy, p.sz);
+      dummy.updateMatrix();
+      im.setMatrixAt(pi, dummy.matrix);
+      const c = STRUCT_COL[p.col] || 0xffffff;
+      const v = 0.88 + 0.24 * hash01(pi * 7 + 3, p.s * 131 + 11, P.seed ^ 0x5703);
+      _c1.setRGB(
+        (((c >> 16) & 255) / 255) * v,
+        (((c >> 8) & 255) / 255) * v,
+        ((c & 255) / 255) * v,
+        THREE.SRGBColorSpace);
+      im.setColorAt(pi, _c1);
+    }
+    im.castShadow = g.mat !== 'glow';
+    im.receiveShadow = g.mat !== 'glow';
+    im.computeBoundingSphere();
+    planetGroup.add(im);
+  }
+}// --- fleet ---------------------------------------------------------------------
 const fleetGroups = [];
 // flat instance layout: each fleet orbit carries its formation members
 function makeLayout(orbits) {
@@ -1769,17 +1641,18 @@ function frame() {
     controls.update();
 
     buildPlanetMeshes(world);
+    buildStructures(world);
     buildFleet(world);
     buildSmoke(world);
     buildBolts(world);
     buildShields(world);
 
     seedEl.textContent = String(P.seed);
-    infoEl.textContent = 'size ' + P.size + ' · ' + world.stats.triangles.toLocaleString() +
+    infoEl.textContent = 'size ' + P.size + ' · ' + world.stats.tris.toLocaleString() +
       ' tris · built in ' + world.stats.buildMs + ' ms';
-    statsEl.textContent = world.stats.voxels.toLocaleString() + ' voxels · ' +
-      world.stats.visibleFaces.toLocaleString() + ' faces · ' + world.stats.chunks +
-      ' chunks · ' + world.fleet.length + ' orbitals · ' + world.flyers.length + ' flyers';
+    statsEl.textContent = world.stats.parts.toLocaleString() + ' parts · ' +
+      world.stats.sites + ' sites · ' + world.stats.rivers + ' rivers · ' +
+      world.fleet.length + ' orbitals · ' + world.flyers.length + ' flyers';
     btnNew.addEventListener('click', () => {
       const q2 = new URLSearchParams(location.search);
       q2.set('seed', String(Math.floor(Math.random() * 2147483647)));
