@@ -156,3 +156,16 @@ POST-SPEC UPDATES (owner direction, after the first release)
   seam, thin polar caps. They drift against the spinning surface (one layer
   faster, one slower the other way), are lit by the fixed sun so the night
   side darkens with the city lights below, and sit above the tallest peaks.
+- Volumetric weather (owner pass): the cloud texture is 2048×1024, 5 octaves
+  (the last one a 37×-frequency "fluff" layer) with baked crown/base shading
+  so individual systems read as lit-from-above masses, not flat stickers.
+  The cumulus shell casts shadows: its custom depth pass keeps only the
+  dense parts (alphaTest), so the terrain below gets dappled cloud shadows.
+  At night an additive warm haze rides just under the clouds, gated per-
+  fragment by the terminator — city lights bleeding into the cloud bases.
+- Terrain detail: mesh density raised to 3.6·R (cap 560) and a second
+  micro-relief octave (f=15.7) so the extra polygons actually show as
+  surface grain instead of a smooth shell.
+- Default start view is the owner's framing: planet-local (−240.87, 129.71,
+  88.69) at size 288 — ~2.0·R from the centre, and that distance IS the
+  default zoom (it scales with ?size). ?cam= still overrides it.

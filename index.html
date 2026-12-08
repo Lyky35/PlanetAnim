@@ -63,7 +63,7 @@ const P = {
   htemp: qn('htemp', 0.8),                         // highest temp (equator): high → desert/lava
   bloom: clamp(qn('bloom', 0.8), 0, 3),
   px: clamp(qn('px', 2), 0.5, 3),                  // pixelRatio cap
-  tod: qn('tod', 0.30),                            // initial spin phase (0..1 of a day)
+  tod: qn('tod', 0.2917),                           // initial spin phase (0..1 of a day)
   rot: qn('rot', 0.02),                            // legacy spin rate (unused: spin = daylen)
   daylen: qn('daylen', 180),                       // seconds per planet rotation
   cam: (() => {                                    // saved view: planet-local x,y,z
@@ -189,7 +189,8 @@ async function buildWorld(P, createNoise2D, onProgress) {
   function heightRaw(nx, ny, nz) {
     // smooth field + micro detail; detail must NOT drive river routing (it
     // makes every shelf look sloped and traps downhill walks in place)
-    let hh = heightSmooth(nx, ny, nz) + fbm(nx, ny, nz, 7.3, nD, 2) * R * 0.0025;
+    let hh = heightSmooth(nx, ny, nz) + fbm(nx, ny, nz, 7.3, nD, 2) * R * 0.0035
+      + fbm(nx, ny, nz, 15.7, nD, 2) * R * 0.0028;        // micro relief for the denser mesh
     if (hh < 0) hh *= 1.5;                          // gentle deeps, flat shelves
     return clamp(hh, -R * 0.09, R * 0.09);
   }
@@ -219,7 +220,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
   // finite-difference slope exposes bare rock on cliffs, and a noise mottle
   // breaks up the bands. No voxels: one continuous surface, smooth normals.
   function buildTerrain() {
-    const W = clamp(Math.round(R * 2.4), 200, 400);
+    const W = clamp(Math.round(R * 3.6), 240, 560);
     const H = Math.round(W / 2);
     const nv = (H + 1) * W;
     const pos = new Float32Array(nv * 3);
@@ -1082,6 +1083,7 @@ const atmoMat = new THREE.ShaderMaterial({
 });
 let atmo = null;   // sized once the world exists
 let cloudA = null, cloudB = null;   // weather shells, sized once the world exists
+let cloudGlow = null;              // city-light haze under the clouds at night
 // --- voxel box accumulator (ships are built from coloured boxes) ------------
 const CUBE_F = [
   { n: [1, 0, 0],  c: [[.5, -.5, .5], [.5, -.5, -.5], [.5, .5, -.5], [.5, .5, .5]] },
@@ -1404,7 +1406,7 @@ function buildPlanetMeshes(world) {
   // other way, so weather visibly drifts against the surface; both are lit by
   // the fixed sun, so the night side goes dark with city lights below.
   const cloudTex = (() => {
-    const W = 1024, H = 512;
+    const W = 2048, H = 1024;
     const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
     const ctx = cv.getContext('2d');
     const img = ctx.createImageData(W, H);
@@ -1416,10 +1418,14 @@ function buildPlanetMeshes(world) {
         const lon = ((x + 0.5) / W) * TAU - Math.PI;
         const dx = cl * Math.cos(lon), dy = sl, dz = cl * Math.sin(lon);
         let f = 2.2, amp = 1, tot = 0, a = 0;
-        for (let o = 0; o < 4; o++) { a += amp * n3(dx * f + 7.3, dy * f, dz * f - 3.1); tot += amp; amp *= 0.5; f *= 2.03; }
-        let d = smoothstep(0.05, 0.40, a / tot);           // crisp cloud systems
+        for (let o = 0; o < 5; o++) { a += amp * n3(dx * f + 7.3, dy * f, dz * f - 3.1); tot += amp; amp *= 0.5; f *= 2.03; }
+        let d = smoothstep(0.06, 0.36, a / tot);           // crisp systems, 37× fluff octave
         d *= 1 - smoothstep(0.86, 1, Math.abs(dy));        // thin polar caps
-        const g = Math.round(d * 255);
+        // volumetric flesh: sunlit crowns, grey bases — the colour channel
+        // carries the shading while the same channel drives alpha
+        const sh = 0.72 + 0.28 * smoothstep(0.15, 0.75,
+          a / tot + 0.35 * n3(dx * 5.1 - 2.2, dy * 5.1, dz * 5.1 + 6.6));
+        const g = Math.round(255 * d * sh);
         const i4 = (y * W + x) * 4;
         img.data[i4] = g; img.data[i4 + 1] = g; img.data[i4 + 2] = g; img.data[i4 + 3] = 255;
       }
@@ -1432,14 +1438,40 @@ function buildPlanetMeshes(world) {
   })();
   cloudA = new THREE.Mesh(
     new THREE.SphereGeometry(world.R * 1.10, 96, 48),
-    new THREE.MeshLambertMaterial({ color: 0xffffff, alphaMap: cloudTex, transparent: true, depthWrite: false, opacity: 0.9 }));
+    new THREE.MeshLambertMaterial({ color: 0xffffff, map: cloudTex, alphaMap: cloudTex, transparent: true, depthWrite: false, opacity: 0.95 }));
+  // the cumulus shell blocks sunlight: depth pass keeps only the dense parts,
+  // so the terrain below gets dappled cloud shadows
+  cloudA.castShadow = true;
+  cloudA.customDepthMaterial = new THREE.MeshDepthMaterial({
+    depthPacking: THREE.RGBADepthPacking, alphaMap: cloudTex, alphaTest: 0.4
+  });
   const cloudTexB = cloudTex.clone();
   cloudTexB.repeat.set(1.7, 1.15);
   cloudB = new THREE.Mesh(
     new THREE.SphereGeometry(world.R * 1.125, 64, 32),
-    new THREE.MeshLambertMaterial({ color: 0xeef4ff, alphaMap: cloudTexB, transparent: true, depthWrite: false, opacity: 0.3 }));
+    new THREE.MeshLambertMaterial({ color: 0xeef4ff, map: cloudTexB, alphaMap: cloudTexB, transparent: true, depthWrite: false, opacity: 0.3 }));
   cloudB.rotation.z = 0.14;
   scene.add(cloudA, cloudB);
+
+  // night weather: city lights bleeding up into the cloud bases. Additive warm
+  // haze gated per-fragment by the terminator, so it only lives on the dark side
+  const cloudGlowMat = new THREE.MeshBasicMaterial({
+    map: cloudTex, color: 0xffa860, transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.55
+  });
+  cloudGlowMat.onBeforeCompile = (sh) => {
+    sh.uniforms.uSun = { value: SUN };
+    sh.vertexShader = sh.vertexShader
+      .replace('void main() {', 'varying vec3 vWDir;\nvoid main() {')
+      .replace('#include <begin_vertex>',
+        '#include <begin_vertex>\n\tvWDir = (modelMatrix * vec4(position, 1.0)).xyz;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('void main() {', 'uniform vec3 uSun;\nvarying vec3 vWDir;\nvoid main() {')
+      .replace('#include <opaque_fragment>',
+        'float nightGlow = 1.0 - smoothstep(-0.12, 0.30, dot(normalize(vWDir), uSun));\n\tdiffuseColor.rgb *= nightGlow;\n#include <opaque_fragment>');
+  };
+  cloudGlow = new THREE.Mesh(new THREE.SphereGeometry(world.R * 1.085, 64, 32), cloudGlowMat);
+  scene.add(cloudGlow);
 }
 
 // --- structures: every part instanced into its mat+shape group -----------------------
@@ -1741,6 +1773,7 @@ function frame() {
   if (cloudA) {
     cloudA.rotation.y = spin0 + t * TAU / (Math.max(1, P.daylen) * 1.3);
     cloudB.rotation.y = spin0 - t * TAU / (Math.max(1, P.daylen) * 6) + 2.1;
+    if (cloudGlow) cloudGlow.rotation.y = cloudA.rotation.y;
   }
 
   // fleet + flyers + moons: each fleet flies rigidly as one formation
@@ -1814,13 +1847,14 @@ function frame() {
 
     phaseEl.textContent = 'building scene…';
     await raf();
-    camera.position.set(world.R * 1.92, world.R * 0.61, world.R * 1.13);   // close framing:
+    // Start view: the owner's favourite framing — planet-local
+    // (-240.87, 129.71, 88.69) at size 288, i.e. ~2.0·R from the centre; the
+    // distance IS the default zoom, and scales with planet size.
+    const homeCam = P.cam || [(-240.87 / 144) * world.R, (129.71 / 144) * world.R, (88.69 / 144) * world.R];
+    camera.position.set(homeCam[0], homeCam[1], homeCam[2]).applyAxisAngle(_v1.set(0, 1, 0), spin0);
     controls.minDistance = world.R * 1.15;                                 // planet fills the view
     controls.maxDistance = world.R * 7;
     controls.target.set(0, 0, 0);
-    if (P.cam) {   // ?cam=x,y,z restores a saved view (planet-local, spin-proof)
-      camera.position.set(P.cam[0], P.cam[1], P.cam[2]).applyAxisAngle(_v1.set(0, 1, 0), spin0);
-    }
     controls.update();
 
     buildPlanetMeshes(world);
