@@ -141,9 +141,12 @@ POST-SPEC UPDATES (owner direction, after the first release)
 - Structures stand truly radial: the site basis is right-handed (makeBasis with
   −(u×r) as z); feeding the reflection to Quaternion.setFromRotationMatrix used
   to lay buildings sideways.
-- Saved camera views: ?cam=x,y,z places the camera in planet-local coordinates
-  (re-applied with the initial spin), and the "Copy view" button copies the
-  full URL (seed / size / daylen / tod / cam) so any view can be revisited.
+- Saved camera views: ?cam=x,y,z[,d] places the camera in planet-local
+  coordinates (re-applied with the initial spin); an optional fourth value is
+  the zoom — absolute distance from the planet centre in world units, sign
+  ignored, clamped to [1.15·R, 7·R]. The "Copy view" button copies the full
+  URL (seed / size / daylen / tod / cam incl. zoom) so any view can be
+  revisited.
 - Real-continent scale pass (owner direction): continent frequency dropped to
   f=1.05 so the globe carries a few huge masses, and coastal fracturing —
   mid-frequency noise masked to near-sea-level — cuts bays, peninsulas and
@@ -180,15 +183,22 @@ POST-SPEC UPDATES (owner direction, after the first release)
   against the sun, so puffs carry flesh and relief. The shadow-casting depth
   pass samples the identical scrolled field, keeping dappled shadows welded to
   the moving puffs, and the night city-light haze scrolls with the same belts.
-- Real sea-ship hulls (owner pass): the warship and merchant fleets wear
-  embedded glTF hulls (CC0 models, base64-inlined so the file stays single and
-  works from file://) — destroyer/cruiser/battlecruiser/battleship share one
-  hull, cargo/colony/recycler share the carrier hull. At load time each hull
-  is yaw-aligned to +Z, flipped so the bowed end leads, scaled to fleet units
-  and topped with procedural sci-fi spin: ion engines burning at the stern and
-  port/starboard nav lamps forward, sharing the body's instance buffer so they
-  ride every formation member. Source materials arrive near-mirror metal (black
-  silhouettes under a single sun); metalness is pulled down to lit plating.
+- Weather systems, not noodles (owner complaint): thresholding a zero-mean
+  fbm near its mean percolates into a filament lattice. Density is now gated
+  by a low-frequency coverage mask, so clear subtropical deserts open between
+  decks; inside a system the density blends a connected billowy deck with
+  denser puff cores, and outside it a moderate broken fair-weather deck keeps
+  no region bare. The cumulus shell also draws above the translucent
+  ocean/lava shells in the transparent pass (renderOrder) — the ocean at
+  renderOrder 5/6 was painting over the clouds and veiling them.
+- Procedural starship hulls (owner pass; they replace the embedded naval
+  glTFs, which read as ordinary sea ships): war classes are lofted fuselages —
+  superellipse station rings swept along +Z with pole-fan caps — carrying
+  swept delta wings, a dorsal fin, twin engine nacelles with burning ion bells
+  and a cockpit canopy; merchant classes are fat freighter hulls with flank
+  cargo tanks and their own ion bells, radiator wings and a dorsal spine.
+  Lengths are per-class in fleet units; glow parts share the body's instance
+  buffer so engines and nav lights ride every formation member.
 - Milky Way sky (owner pass): the gradient dome now samples an embedded
   equirectangular panorama of the real southern sky (see attributions) under
   the analytic sun glow, so the backdrop carries genuine star clouds instead of
@@ -201,12 +211,9 @@ POST-SPEC UPDATES (owner direction, after the first release)
   clearcoated physical materials reflecting a PMREM environment baked from the
   sky panorama — mirror glints instead of dead grey slabs.
 - ?cam= parsing is lenient: any comma list with at least three finite values
-  places the camera (extra trailing numbers are ignored).
+  places the camera, a fourth sets the zoom, anything beyond is ignored.
 
 ATTRIBUTIONS
 - Sky panorama: "The Entire Sky in One Picture" — ESO, S. Brunier et al.,
   eso0932a (the Milky Way over La Silla), licensed CC BY 4.0.
   Source: https://cdn.eso.org/images/large/eso0932a.jpg (embedded, base64).
-- Ship hull models: CC0-licensed glTF warship/carrier models distributed via
-  mint.gg (public-domain dedication); embedded as base64, no further rights
-  reserved.
