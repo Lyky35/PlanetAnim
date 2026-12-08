@@ -1,0 +1,95 @@
+Build "a spinning voxel planet": a huge living, procedurally generated planet, as one self-contained file named planet.html in the current working directory.
+
+Ground Rules
+1) Work only inside the current working directory. Create exactly one file: ./index.html. Do not read, list, move, upload or change any other file on this computer, and do not assume any username, home folder, operating system or installed app.
+2) No build step, no bundler, no npm install, no local assets, no image textures, no external models. Inline CSS plus ONE inline <script type="module">. Third-party code only through an importmap pointing at a public CDN.
+3) The page must work in two ways: double-click to open from disk (file://), and through any static server (python3 -m http.server, npx serve). It must open in a current Chrome, Edge, Firefox or Safari with ZERO console errors.
+4) Everything is generated from code and a seed. Same seed, same planet, on every machine.
+
+Stack
+Feel free to find other stacks, effects etc if they fit.
+
+- three@0.186.1 through an importmap: "three": "https://unpkg.com/three@0.186.1/build/three.module.js", "three/addons/": "https://unpkg.com/three@0.186.1/examples/jsm/"
+- simplex-noise@4.0.3: "https://cdn.jsdelivr.net/npm/simplex-noise@4.0.3/+esm"
+- Imports: THREE, OrbitControls, EffectComposer, RenderPass, UnrealBloomPass, OutputPass, createNoise2D.
+- <link rel="icon" href="data:,"> so the browser asks for no favicon.
+
+SEED AND DETERMINISM
+
+- Seed source: URL ?seed=<integer>, else the default SEED = 12082026
+Show the seed in the panel. A "New Planet" button reloads the page with a random seed in the URL, so every planet can be shared as a link.
+
+- hash01(x,z) and hash3(x,y,z): Math.imul-based integer hashes salted with the seed. Use them for per-voxel decisions (colour variation, flowers) so those never consume rand() calls.
+
+- Never use Math.random() for anything that changes the world. Run the generators in this fixed order, because a different order gives a different planet: terrain → river → cities + lights → fleet → satelites → building landmarks (factories, palace, labs, shipyards, mountains, small shield, large shield).
+
+- The world options should use source URL just like SEED
+
+Size = where smallest is 90, and largest is 252
+
+ltemp = it dictates lowest temp on the planet (Negative makes it white-ish freeze/snow, from its poles down.)
+htemp = it dictates highest temp on the planet (Higher temps go from lush greens, desert, and lava when it reaches such temps.)
+The planet should go from lowest on poles to highest on equator. 
+
+
+Each "count" should take specific amount thats provided in url, and calculate % of the planet based on size of the planet.
+
+city = count
+solar plants = count
+fusion reactor = count
+shipyard = count
+lab = count
+defense = count
+
+In orbit of the planet it should be objects by amount
+
+satellites = count
+spacedock = count
+lightfighter = count
+heavyfighter = count
+cruiser = count
+battleship = count
+battlecruiser = count
+bomber = count
+destroyer = count
+deathstar = count
+reaper = count
+pathfinder = count
+smallcargo = count
+largecargo = count
+colonyship = count
+recycler = count
+spysat = count
+moon = count
+
+LANDMARKS
+- Factories should be dense buildings that emit some smoke
+- It should be an imperial palace like planetary sci-fi capital
+- labs should be laboratories with some lightning around them
+- shipyards should spawn small crafts flying on the planet
+- small shield should be a visible green electromagnetic field from medium size spire like buildings, they should spawn in random areas on the planet.
+- large shield should be a visible blue electromagnetic field from large size spire like buildings and cover whole large swats of the planet in that blue bubbles.
+
+SKY, DAY & NIGHT
+- Gradient sky dome (SphereGeometry 2600, BackSide ShaderMaterial, fog false) with uniforms topColor, horizonColor, sunDir, sunColor, sunIntensity. Sun glow = sunColor*(pow(s,240)*1.7 + pow(s,14)0.3I + pow(s,3)0.09I).
+- Clock: DAY_LEN 180 s, start timeOfDay 0.30. ang = (timeOfDay − 0.25)*TAU; sunDir = normalize(cos(ang)*0.78, sin(ang), cos(ang)*0.42); day = smoothstep(−0.06, 0.20, sunDir.y); night = 1 − day; dusk = pow(clamp01(1 − |sunDir.y|/0.30), 1.4).
+Colours: top = mix(04070f, 2a63c8, day) toward 2a4a86 by dusk0.35; horizon = mix(0b1530, a9cdea, day) toward ffab6a by dusk0.85.
+- Sun: DirectionalLight, colour mix(ffa04d → fff3e0, elevation/0.5), intensity day2.6, shadow map 4096, PCFSoftShadowMap, orthographic box ±260, follows the camera target (snapped to 8-voxel steps so shadows don't swim). Moon: 9db4ff, intensity night0.5, no shadow. HemisphereLight 0.2 + day*0.75.
+- Night lights from all structures, and ships, no lights during the day
+- Post: EffectComposer → RenderPass → UnrealBloomPass(strength bloom*(1 + night*0.6), radius 0.6, threshold 0.72) → OutputPass. ACESFilmicToneMapping, exposure 1.0, pixelRatio min(devicePixelRatio, pixelSetting).
+
+CAMERA
+It should position itself on the side of the planet so we can see it slowly spin, and we can see orbiting objects.
+
+PERFORMANCE
+- One mesh per chunk per bucket, frustum culling on (set each chunk's bounding sphere). No per-frame allocations: reuse one Object3D, Vector3, Color and Matrix4 for all instance updates.
+- Build time for the default seed under ~10 s on a normal laptop, with the progress overlay updating the whole time.
+
+
+VERIFY BEFORE YOU FINISH (use whatever tools your environment has; never touch files outside this folder)
+Syntax: extract the module script and check it (for example node --check on a copy with the import lines replaced by stubs). Fix every error.
+Headless dry run, if Node is available: run the world generator and the mesher with stubbed THREE objects and the default seed. Check that it finishes, report the voxel count, the visible-face count and the triangle count, and check 0 floating voxels (a flood fill from every solid voxel at y ≤ 1 over 6 neighbours must reach every solid voxel; bridges, wall walkways, torii and boats were the usual offenders).
+Determinism: run the generator twice with the same seed and compare a hash of the voxel array; the hashes must match. Run once with another seed and confirm the hash differs.
+Browser check, only if your environment already provides a browser tool: open index.html, wait until the loading overlay disappears, confirm zero console errors and take a screenshot of the overview and the night festival preset. If no browser is available, say so and tell the user to open the file by double-clicking it.
+Finish with a short note: how to open the file, the default seed, the triangle count, and the controls.
+
