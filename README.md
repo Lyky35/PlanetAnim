@@ -175,30 +175,49 @@ POST-SPEC UPDATES (owner direction, after the first release)
 - Earth-like air currents (owner pass): the weather is ONE cumulus shell that
   rides inside the planet group, and its motion is no longer a rigid spin
   offset — every latitude band scrolls through the cloud UVs at its own zonal
-  wind speed (trade easterlies in the tropics, strong westerlies peaking
-  mid-latitudes, polar easterlies up high), so belts shear against each other
-  and against the ground like real currents. Density is painted at 4096×2048
-  (4× the pixels of the old layer); vertices displace outward along the same
-  scrolled field and the fragment shader bump-shades the density gradient
-  against the sun, so puffs carry flesh and relief. The shadow-casting depth
-  pass samples the identical scrolled field, keeping dappled shadows welded to
-  the moving puffs, and the night city-light haze scrolls with the same belts.
+  wind speed (trade easterlies in the tropics, westerlies mid-latitudes, polar
+  easterlies up high). The belts are deliberately weak and share a rigid
+  drift: strong differential shear shredded every system into spaghetti
+  filaments within seconds, so motion stays visible without destroying it.
+  Density is painted at 4096×2048 (4× the pixels of the old layer). The
+  shadow-casting depth pass samples the identical scrolled field, keeping
+  dappled shadows welded to the moving puffs, and the night city-light haze
+  scrolls with the same belts.
+- Volumetric cumulus, no boil (owner pass): the old shell displaced its
+  vertices outward along the scrolled field, and the moving field boiling
+  under a 160×80 vertex grid made the whole layer vibrate; displacement is
+  gone. Instead the fragment shader composites three parallax depth decks
+  front-to-back per fragment — deeper decks shift against the view tilt, so
+  orbiting the planet reads as thickness — with optical depth that grows at
+  grazing limbs, baked crown/base shading for relief, and a static blue-noise
+  dither (no time term, so no shimmer). Sun and camera enter the shader in
+  the cloud mesh's own object space (spin AND the weather park rotation),
+  which is what kept day-side clouds lighting up like night-side ones.
+  Bloom's threshold sits above day-side cloud luminance so sunlit cumulus
+  cannot bleed a grey skirt over the disc.
 - Weather systems, not noodles (owner complaint): thresholding a zero-mean
-  fbm near its mean percolates into a filament lattice. Density is now gated
-  by a low-frequency coverage mask, so clear subtropical deserts open between
+  fbm near its mean percolates into a filament lattice. Density is gated by
+  a low-frequency coverage mask, so clear subtropical deserts open between
   decks; inside a system the density blends a connected billowy deck with
-  denser puff cores, and outside it a moderate broken fair-weather deck keeps
-  no region bare. The cumulus shell also draws above the translucent
+  denser puff cores, and outside it the fair-weather cumulus breaks into
+  discrete humulis fields (a second cell-frequency gate) instead of a grey
+  film over the ocean. The cumulus shell also draws above the translucent
   ocean/lava shells in the transparent pass (renderOrder) — the ocean at
   renderOrder 5/6 was painting over the clouds and veiling them.
 - Procedural starship hulls (owner pass; they replace the embedded naval
-  glTFs, which read as ordinary sea ships): war classes are lofted fuselages —
-  superellipse station rings swept along +Z with pole-fan caps — carrying
-  swept delta wings, a dorsal fin, twin engine nacelles with burning ion bells
-  and a cockpit canopy; merchant classes are fat freighter hulls with flank
-  cargo tanks and their own ion bells, radiator wings and a dorsal spine.
-  Lengths are per-class in fleet units; glow parts share the body's instance
-  buffer so engines and nav lights ride every formation member.
+  glTFs, which read as ordinary sea ships): every flying class gets its own
+  silhouette in the reference shelf's vocabulary — needle interceptors
+  (light/heavy fighters), blunt-nosed bomber mantas with a glowing spine,
+  quad-pod pathfinders with a sensor dish, long cruisers with dorsal spine and
+  nacelles, sponson destroyers with a top turret, modular stacked
+  battlecruisers, low-slung grey battleships with segmented ridges, faceted
+  stealth reapers with red slits, ribbed pod haulers, container trains on a
+  spine, habitat saucers with a glowing rim, and claw tugs with an amber
+  scoop. All are lofts of superellipse station rings swept along +Z with
+  plates, fins, pods and ion bells; hulls carry real girth (a 1:40 needle
+  read as a sliver, not a warship). Lengths are per-class in fleet units;
+  glow parts share the body's instance buffer so engines and nav lights ride
+  every formation member. The Death Star keeps its special builder.
 - Milky Way sky (owner pass): the gradient dome now samples an embedded
   equirectangular panorama of the real southern sky (see attributions) under
   the analytic sun glow, so the backdrop carries genuine star clouds instead of

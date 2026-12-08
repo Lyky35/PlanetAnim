@@ -985,8 +985,11 @@ const rt = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
 });
 const composer = new EffectComposer(renderer, rt);
 composer.addPass(new RenderPass(scene, camera));
+// threshold sits above day-side cloud luminance: sunlit cumulus must not
+// bleed a grey skirt over the whole disc — night lights and engines still
+// sit above it and keep their glow
 const bloomPass = new UnrealBloomPass(
-  new THREE.Vector2(window.innerWidth, window.innerHeight), P.bloom, 0.6, 0.72);
+  new THREE.Vector2(window.innerWidth, window.innerHeight), P.bloom, 0.6, 0.85);
 composer.addPass(bloomPass);
 composer.addPass(new OutputPass());
 
@@ -1080,21 +1083,25 @@ const atmoMat = new THREE.ShaderMaterial({
 });
 let atmo = null;   // sized once the world exists
 let cloudA = null;                // the single cumulus shell, sized once the world exists
+let CLOUD_MAT = null;             // its volumetric shader, for per-frame uniforms
 let cloudGlow = null;             // city-light haze under the clouds at night
 let CLOUD_TEX = null;             // painted once per planet, shared by every shell
 const uWindTime = { value: 0 };   // seconds; one shared uniform drives all belts
 
 // GLSL: zonal wind belts in UV-units/second as a function of latitude in
-// degrees. Earth-like: trade easterlies (westward) in the tropics, strong
-// westerlies peaking mid-latitudes, polar easterlies up high. Magnitudes are
-// exaggerated relative to the spin so the shear is actually visible.
+// degrees. Earth-like shape: trade easterlies (westward) in the tropics,
+// westerlies peaking mid-latitudes, polar easterlies up high, on top of a
+// shared rigid drift. The belt DIFFERENTIAL stays tiny on purpose: zonal
+// shear stretches a weather system into filaments at any rate you can
+// actually watch, so the belts only shear over minutes, not seconds.
 const WIND_GLSL = `
 float windBelt(float latDeg) {
   float aw = abs(latDeg);
-  float trade = -0.010 * (1.0 - smoothstep(8.0, 28.0, aw));
-  float west  =  0.022 * smoothstep(28.0, 45.0, aw) * (1.0 - smoothstep(58.0, 72.0, aw));
-  float polar = -0.007 * smoothstep(60.0, 75.0, aw);
-  return trade + west + polar;
+  float drift = 0.0012;
+  float trade = -0.0006 * (1.0 - smoothstep(8.0, 28.0, aw));
+  float west  =  0.0011 * smoothstep(28.0, 45.0, aw) * (1.0 - smoothstep(58.0, 72.0, aw));
+  float polar = -0.0005 * smoothstep(60.0, 75.0, aw);
+  return drift + trade + west + polar;
 }`;
 
 // The shells carry their own scrolled UV varying (vWindUv) built from the raw
@@ -1104,53 +1111,88 @@ float windBelt(float latDeg) {
 // Every shell (lit, glow, depth) scrolls identically, so shadows, night glow
 // and relief stay welded to the moving puffs.
 const WIND_VARYING = 'uniform float uWindTime;\nvarying vec2 vWindUv;\n' + WIND_GLSL;
-function windVert(tex, displace) {
+function windVert(tex) {
   return (sh) => {
     sh.uniforms.uWindTime = uWindTime;
     sh.uniforms.uCloudTex = { value: tex };
     sh.vertexShader = sh.vertexShader
-      .replace('void main() {', WIND_VARYING + (displace ? 'uniform sampler2D uCloudTex;\nuniform float uDisp;\nvarying vec3 vWindN;\n' : '') + '\nvoid main() {')
+      .replace('void main() {', WIND_VARYING + '\nvoid main() {')
       .replace('#include <begin_vertex>',
         '#include <begin_vertex>\n' +
         '\tvWindUv = uv;\n' +
-        '\tvWindUv.x -= uWindTime * windBelt((uv.y - 0.5) * 180.0);\n' +
-        (displace ? '\tvWindN = normalize(position);\n\ttransformed += vWindN * (texture2D(uCloudTex, vWindUv).a - 0.32) * uDisp;\n' : ''));
+        '\tvWindUv.x -= uWindTime * windBelt((uv.y - 0.5) * 180.0);\n');
   };
 }
+// Volumetric cumulus without a raymarch: three parallax depth layers are
+// composited front-to-back per fragment on the shell. Deeper layers shift
+// against the view tilt (parallax when you orbit), grazing angles get a long
+// optical path (thick bright limbs), and the baked crown shading plus the
+// sun dot self-shade each layer. Sampling stays on the same smooth scrolled
+// vWindUv the flat shader used, so mips, wraps and seams behave exactly as
+// they always did; and with no vertex displacement the shell cannot boil.
 function makeCloudMat(tex, R) {
-  const mat = new THREE.MeshLambertMaterial({
-    color: 0xffffff, transparent: true, depthWrite: false, opacity: 0.96
+  return new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    uniforms: {
+      uCloudTex: { value: tex },
+      uCamObj: { value: new THREE.Vector3(0, 0, 1) },
+      uSunObj: { value: new THREE.Vector3(0, 1, 0) },
+      uWindTime
+    },
+    vertexShader: `
+      uniform float uWindTime;
+      varying vec3 vObj;
+      varying vec2 vWindUv;
+      ${WIND_GLSL}
+      void main() {
+        vObj = position;
+        vWindUv = uv;
+        vWindUv.x -= uWindTime * windBelt((uv.y - 0.5) * 180.0);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      uniform sampler2D uCloudTex;
+      uniform vec3 uCamObj, uSunObj;
+      varying vec3 vObj;
+      varying vec2 vWindUv;
+      void main() {
+        vec3 N = normalize(vObj);
+        vec3 V = normalize(vObj - uCamObj);
+        // optical depth: head-on sees one deck, grazing sees the limb slab
+        float op = clamp(1.0 / (0.30 + 0.70 * abs(dot(N, V))), 1.0, 3.2);
+        // view tilt expressed in local east/north, as a uv-space parallax
+        vec3 E = normalize(cross(vec3(0.0, 1.0, 0.0), N) + vec3(1e-5, 0.0, 0.0));
+        vec3 Nn = cross(N, E);
+        vec2 tg = vec2(dot(V, E), dot(V, Nn));
+        float sun = max(dot(N, normalize(uSunObj)), 0.0);
+        vec3 acc = vec3(0.0);
+        float T = 1.0;
+        for (int k = 0; k < 3; k++) {
+          float fk = float(k);
+          // parallax: each deeper deck sits further in, shifted by view tilt
+          vec2 uv = vWindUv + tg * (0.004 + 0.007 * fk);
+          vec4 s = texture2D(uCloudTex, uv);
+          // crisp wisp cutoff: thin haze contributes nothing, mid density
+          // reaches full weight so decks read white instead of grey film
+          float w = smoothstep(0.10, 0.38, s.a);
+          float sig = w * op * (0.30 + 0.11 * fk);
+          float crown = 0.40 + 0.80 * s.r;      // baked crown/base shading
+          float lit = (0.10 + 0.90 * sun) * crown;
+          acc += T * sig * vec3(1.0, 0.99, 0.97) * lit;
+          T *= 1.0 - sig;
+          if (T < 0.02) break;
+        }
+        if (T > 0.985) discard;
+        gl_FragColor = vec4(acc, 1.0 - T);
+      }`
   });
-  const wind = windVert(tex, true);
-  mat.onBeforeCompile = (sh) => {
-    wind(sh);
-    sh.uniforms.uDisp = { value: R * 0.05 };         // puff flesh, in planet units
-    sh.uniforms.uSunObj = { value: SUN };            // clouds ride the planet: sun is static here
-    sh.fragmentShader = sh.fragmentShader
-      .replace('void main() {',
-        'uniform sampler2D uCloudTex;\nuniform vec3 uSunObj;\nvarying vec2 vWindUv;\nvarying vec3 vWindN;\nvoid main() {')
-      .replace('#include <map_fragment>', `
-        vec4 sampled = texture2D(uCloudTex, vWindUv);
-        diffuseColor *= sampled;
-        // bump-shade the density gradient against the sun: crowns catch light,
-        // leeward flanks fall into shadow — relief, not a flat sticker
-        vec3 Nb = normalize(vWindN);
-        vec3 Te = normalize(cross(vec3(0.0, 1.0, 0.0), Nb + vec3(1e-4, 0.0, 0.0)));
-        vec3 Tn = cross(Nb, Te);
-        float e = 0.0006;
-        float dX = texture2D(uCloudTex, vWindUv + vec2(e, 0.0)).a - texture2D(uCloudTex, vWindUv - vec2(e, 0.0)).a;
-        float dY = texture2D(uCloudTex, vWindUv + vec2(0.0, e)).a - texture2D(uCloudTex, vWindUv - vec2(0.0, e)).a;
-        float m = -3.5 * (dX * dot(uSunObj, Te) + dY * dot(uSunObj, Tn));
-        diffuseColor.rgb *= clamp(1.0 + m, 0.35, 1.7);`);
-  };
-  return mat;
 }
 function makeCloudGlowMat(tex) {
   const mat = new THREE.MeshBasicMaterial({
     color: 0xffa860, transparent: true,
     blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.55
   });
-  const wind = windVert(tex, false);
+  const wind = windVert(tex);
   mat.onBeforeCompile = (sh) => {
     wind(sh);
     sh.uniforms.uSun = { value: SUN };
@@ -1172,7 +1214,7 @@ function makeCloudGlowMat(tex) {
 }
 function makeCloudDepthMat(tex) {
   const mat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-  const wind = windVert(tex, false);
+  const wind = windVert(tex);
   mat.onBeforeCompile = (sh) => {
     wind(sh);
     sh.fragmentShader = sh.fragmentShader
@@ -1214,12 +1256,18 @@ async function makeCloudTexture(setProgress) {
         const cv = 0.62 * n3(dx * 1.05 + 11.7, dy * 1.05 - 4.2, dz * 1.05 + 7.9)
                  + 0.38 * n3(dx * 2.2 - 8.8, dy * 2.2 + 3.3, dz * 2.2 - 1.6);
         const cov = smoothstep(-0.30, 0.35, cv);
-        // inside a system: dense billowy deck with puff cores; outside it a
-        // moderate broken fair-weather deck, so no desert is ever bare ocean
+        // inside a system: dense billowy deck with puff cores; outside it the
+        // fair-weather cumulus breaks into discrete humulis fields — a mottled
+        // low-frequency mask alone still reads as a grey film over the ocean,
+        // so a second cell-frequency gate cuts the deck into scattered puffs
+        const mott = smoothstep(0.10, 0.60, n3(dx * 1.7 - 3.3, dy * 1.7 + 8.1, dz * 1.7 - 5.2));
+        const cells = smoothstep(0.35, 0.70, n3(dx * 4.3 + 2.2, dy * 4.3 - 6.4, dz * 4.3 + 9.1));
         const d = (cov * Math.max(smoothstep(-0.05, 0.32, a / tot),
           0.85 * smoothstep(0.26, 0.50, a / tot))
-          + (1 - cov) * 0.55 * smoothstep(0.05, 0.42, a / tot)) * pol;
-        const sh = 0.72 + 0.28 * smoothstep(0.15, 0.75, a / tot);
+          + (1 - cov) * 0.85 * mott * cells * smoothstep(0.18, 0.45, a / tot)) * pol;
+        // baked crown shading with real contrast: deck rims stay grey, puff
+        // cores go bright, so the volume shader has relief to light with
+        const sh = 0.50 + 0.50 * smoothstep(0.10, 0.85, a / tot);
         const i4 = (y * W + x) * 4;
         const g = Math.round(255 * d * sh);
         img.data[i4] = g; img.data[i4 + 1] = g; img.data[i4 + 2] = g;
@@ -1277,37 +1325,6 @@ const HULL = 0x9aa3ad, HULL2 = 0x6c757f, DARK = 0x3a4048, MET = 0x8f97a3,
 
 // every ship flies nose-first along +z; last element = glow part (night lights)
 const MODELS = {
-  lightfighter: [
-    [0, 0, 0, 1.0, 0.6, 4.2, HULL], [0, 0.35, 1.5, 0.5, 0.3, 1.2, DARK],
-    [0, 0.52, 1.6, 0.34, 0.16, 0.8, WIN, 1],
-    [-1.7, -0.05, -0.5, 2.6, 0.14, 1.5, HULL2], [1.7, -0.05, -0.5, 2.6, 0.14, 1.5, HULL2],
-    [-2.8, 0.18, -0.8, 0.28, 0.55, 1.0, ACC], [2.8, 0.18, -0.8, 0.28, 0.55, 1.0, ACC],
-    [0, 0, -2.1, 0.7, 0.45, 0.7, DARK], [0, 0, -2.45, 0.5, 0.32, 0.4, ENG, 1]],
-  heavyfighter: [
-    [0, 0, 0.2, 1.3, 0.8, 4.6, HULL2], [0, 0.45, 1.8, 0.6, 0.4, 1.2, DARK],
-    [0, 0.62, 1.9, 0.4, 0.2, 0.7, ION, 1],
-    [-1.9, 0, -0.6, 2.8, 0.2, 1.8, HULL], [1.9, 0, -0.6, 2.8, 0.2, 1.8, HULL],
-    [-2.2, 0.3, -1.2, 0.9, 0.6, 1.6, DARK], [2.2, 0.3, -1.2, 0.9, 0.6, 1.6, DARK],
-    [-2.2, 0.3, -2.05, 0.6, 0.4, 0.35, ENG, 1], [2.2, 0.3, -2.05, 0.6, 0.4, 0.35, ENG, 1],
-    [0, 0.1, -2.3, 0.5, 0.4, 0.5, DARK]],
-  bomber: [
-    [0, 0, 0, 1.8, 1.3, 5.5, DARK], [0, 0.55, 2.0, 0.7, 0.4, 1.0, HULL2],
-    [0, 0.62, 2.55, 0.5, 0.25, 0.15, ION, 1],
-    [0, -0.15, -0.5, 6.5, 0.25, 2.2, HULL2],
-    [-1.7, -0.1, -1.6, 0.9, 0.7, 2.2, DARK], [1.7, -0.1, -1.6, 0.9, 0.7, 2.2, DARK],
-    [-1.7, -0.1, -2.75, 0.6, 0.45, 0.35, ENG, 1], [1.7, -0.1, -2.75, 0.6, 0.45, 0.35, ENG, 1],
-    [0, -0.85, 0.6, 0.9, 0.5, 2.0, DARK]],
-  reaper: [
-    [0, 0, 0, 1.2, 1.0, 6, SAIL], [0, 0.35, 2.4, 0.6, 0.4, 1.0, SAIL],
-    [0, 0.42, 2.95, 0.3, 0.2, 0.25, RED, 1],
-    [-2.3, 0.15, -1.2, 3.4, 0.18, 1.7, 0x2c3038], [2.3, 0.15, -1.2, 3.4, 0.18, 1.7, 0x2c3038],
-    [-2.3, 0.45, -1.9, 0.5, 0.5, 0.9, SAIL], [2.3, 0.45, -1.9, 0.5, 0.5, 0.9, SAIL],
-    [-0.45, 0, -3.15, 0.4, 0.4, 0.5, 0xff4444, 1], [0.45, 0, -3.15, 0.4, 0.4, 0.5, 0xff4444, 1]],
-  pathfinder: [
-    [0, 0, 0, 0.8, 0.8, 6, HULL], [0, 0, 3.6, 0.3, 0.3, 1.8, MET],
-    [0, 0, 4.6, 1.5, 1.5, 0.14, HULL2],
-    [-1.9, 0, -1.5, 2.8, 0.08, 1.7, PNL], [1.9, 0, -1.5, 2.8, 0.08, 1.7, PNL],
-    [0, 0.55, 0, 0.22, 0.22, 0.22, GRN, 1], [0, 0, -3.2, 0.4, 0.4, 0.4, ION, 1]],
   spacedock: [
     [0, 0, 0, 3, 3, 8, HULL2], [0, 0, 0, 9, 0.6, 0.9, HULL], [0, 0, 0, 0.9, 0.6, 9, HULL],
     [-4.9, 0, 0, 1.0, 1.0, 1.0, DARK], [4.9, 0, 0, 1.0, 1.0, 1.0, DARK],
@@ -1523,18 +1540,20 @@ function buildPlanetMeshes(world) {
   scene.add(atmo);
 
   // --- clouds / weather: ONE cumulus shell that behaves like Earth's air -----
-  // The shell rides with the planet (it lives in planetGroup), and drift comes
+  // The shell rides with the planet (it lives in planetGroup) and drift comes
   // from the shader: every latitude band scrolls at its own zonal-wind speed —
   // trade easterlies near the equator, strong westerlies mid-latitudes, polar
-  // easterlies up high — so belts shear against each other and against the
-  // ground, like real currents. Density is painted at 4096×2048 (4× the pixels
-  // of the old layer); vertices displace outward along the same scrolled field
-  // and the fragment shader bump-shades the density gradient, so puffs have
-  // flesh and relief instead of reading as flat stickers.
+  // easterlies up high — but the belts are weak and share a rigid drift, so
+  // systems move like weather instead of being sheared into filaments.
+  // Density is painted at 4096×2048 (4× the pixels of the old layer); the
+  // fragment shader composites three parallax depth decks front-to-back with
+  // limb-length optical depth and baked crown shading, so the cumulus reads
+  // as a volume with thickness and relief — and with no vertex displacement
+  // the shell can never boil or vibrate.
   const cloudTex = CLOUD_TEX;
   cloudA = new THREE.Mesh(
     new THREE.SphereGeometry(world.R * 1.10, 160, 80),
-    makeCloudMat(cloudTex, world.R));
+    (CLOUD_MAT = makeCloudMat(cloudTex, world.R)));
   // the cumulus shell blocks sunlight: the depth pass samples the SAME scrolled
   // field, so dappled shadows stay welded to the moving puffs
   cloudA.castShadow = true;
@@ -1611,19 +1630,42 @@ function buildStructures(world) {
     planetGroup.add(im);
   }
 }// --- fleet ---------------------------------------------------------------------
-// Procedural starship hulls: the warship and merchant classes are lofts —
-// superellipse cross-sections swept along +Z into a tapered fuselage — plus
-// swept wings, engine nacelles, a cockpit canopy and glow engines, so the
-// fleets read as starships instead of boxes or boats. Nose-first along +Z
-// like every other model; glow parts share the body's instance buffer.
-const SHIP_KIND = {
-  cruiser: 'war', battleship: 'war', battlecruiser: 'war', destroyer: 'war',
-  smallcargo: 'merch', largecargo: 'merch', colonyship: 'merch', recycler: 'merch'
-};
+// Procedural starship hulls: one silhouette per flying class, lofted from
+// superellipse station rings swept along +Z (plus plates, fins, pods and glow
+// bells), nose-first like every other model; glow parts share the body's
+// instance buffer. Silhouettes follow the owner's reference shelf (SpaceShelf
+// unit art): needle interceptors, blunt-nosed bomber mantas, quad-pod
+// explorers, long cruisers with nacelles, sponson destroyers, modular
+// battlecruisers, low-slung grey battleships, faceted stealth reapers, ribbed
+// pod haulers, container trains, habitat saucers and claw tugs.
 const SHIP_LEN = {   // fleet units, nose-to-stern
-  battleship: 9.0, battlecruiser: 8.0, cruiser: 6.5, destroyer: 5.5,
-  largecargo: 8.0, colonyship: 9.0, smallcargo: 5.5, recycler: 6.5
+  lightfighter: 2.2, heavyfighter: 2.6, bomber: 3.2, pathfinder: 3.6,
+  cruiser: 6.5, destroyer: 5.5, battlecruiser: 8.0, battleship: 9.0,
+  reaper: 8.0, smallcargo: 5.5, largecargo: 8.0, colonyship: 9.0,
+  recycler: 6.5
 };
+const SHIP_BUILD = {
+  lightfighter: fighterHull, heavyfighter: heavyHull, bomber: bomberHull,
+  pathfinder: pathHull, cruiser: cruiserHull, destroyer: destroyHull,
+  battlecruiser: bcHull, battleship: battleshipHull, reaper: reaperHull,
+  smallcargo: podHull, largecargo: trainHull, colonyship: saucerHull,
+  recycler: clawHull
+};
+// shared furniture: canopy bubble, nav lamps, ion bells, window strips
+function canopy(T, x, y, z, s) {
+  const g = new THREE.SphereGeometry(1, 10, 8);
+  g.scale(s[0], s[1], s[2]);
+  g.translate(x, y, z);
+  addGeo(T, g, specColor(0x2e4f86), false);
+  g.dispose();
+}
+function navLights(T, w, z, y) {
+  const yy = y || 0;
+  addBox(T, -w, yy, z, 0.045, 0.045, 0.045, specColor(RED), 1);
+  addBox(T, w, yy, z, 0.045, 0.045, 0.045, specColor(GRN), 1);
+}
+function bell(T, x, y, z, r) { addCyl(T, x, y, z, r, 0.09, specColor(ION), true); }
+function winStrip(T, x, y, z, sx, sy, sz) { addBox(T, x, y, z, sx, sy, sz, specColor(WIN), 1); }
 // merge a primitive geometry (already transformed) into the part buffer
 function addGeo(T, geo, rgb, glow) {
   const P = glow ? T.gp : T.p, N = glow ? T.gn : T.n,
@@ -1689,15 +1731,15 @@ function plateGeo(pts, thick) {
   g.translate(0, thick / 2, 0);
   return g;
 }
-// vertical fin: same plate standing in the z-y plane
-function addFin(T, pts, thick, rgb) {
+// vertical fin: same plate standing in the z-y plane, offset x units outboard
+function addFin(T, pts, thick, rgb, x) {
   const sh = new THREE.Shape();
   sh.moveTo(pts[0][0], pts[0][1]);
   for (let i = 1; i < pts.length; i++) sh.lineTo(pts[i][0], pts[i][1]);
   sh.closePath();
   const g = new THREE.ExtrudeGeometry(sh, { depth: thick, bevelEnabled: false });
   g.rotateY(-Math.PI / 2);         // shape x -> world z, depth -> world x
-  g.translate(thick / 2, 0, 0);
+  g.translate(thick / 2 + (x || 0), 0, 0);
   addGeo(T, g, rgb, false);
   g.dispose();
 }
@@ -1731,37 +1773,232 @@ function mirrorX(g) {
   }
   p.needsUpdate = true; n.needsUpdate = true;
 }
-function warHull(T) {
-  const hull = specColor(HULL), hull2 = specColor(HULL2), dark = specColor(DARK),
-    canopy = specColor(0x2e4f86);
-  // tapered fuselage: blunt engine deck aft, needle bow forward
+// interceptors: needle darts with swept wings — the first ships of an empire
+function fighterHull(T) {
   addGeo(T, loftHull([
-    [-0.50, 0.115, 0.090], [-0.40, 0.185, 0.145], [-0.12, 0.235, 0.180],
-    [0.12, 0.215, 0.165], [0.32, 0.140, 0.115], [0.50, 0.040, 0.035]
-  ], 0.8, 8), hull, false);
-  // swept delta wings
-  const wing = [[0.08, 0.24], [0.52, -0.24], [0.44, -0.34], [0.08, -0.30]];
+    [-0.50, 0.055, 0.045], [-0.25, 0.085, 0.065], [0.05, 0.075, 0.055],
+    [0.30, 0.045, 0.035], [0.50, 0.012, 0.010]
+  ], 0.75, 6), specColor(HULL), false);
+  const wing = [[0.06, 0.10], [0.34, -0.30], [0.24, -0.36], [0.02, -0.12]];
   for (const s of [1, -1]) {
-    const g = plateGeo(wing, 0.030);
-    g.translate(0, -0.02, 0);
+    const g = plateGeo(wing, 0.020);
     if (s < 0) mirrorX(g);
-    addGeo(T, g, hull2, false);
+    addGeo(T, g, specColor(HULL2), false);
     g.dispose();
-    addBox(T, s * 0.50, -0.02, -0.28, 0.05, 0.05, 0.05, specColor(s < 0 ? RED : GRN), 1);
   }
-  // dorsal fin
-  addFin(T, [[-0.46, 0.05], [-0.30, 0.26], [-0.18, 0.26], [-0.12, 0.05]], 0.025, dark);
-  // engine nacelles with ion bells
+  addFin(T, [[-0.46, 0.02], [-0.34, 0.15], [-0.26, 0.15], [-0.22, 0.02]], 0.018, specColor(DARK), 0);
+  canopy(T, 0, 0.062, 0.16, [0.045, 0.035, 0.10]);
+  bell(T, 0, 0, -0.50, 0.035);
+  navLights(T, 0.30, -0.32);
+}
+// heavy fighters: stubbier armoured interceptors with forward wing pods
+function heavyHull(T) {
+  addGeo(T, loftHull([
+    [-0.45, 0.090, 0.075], [-0.15, 0.130, 0.105], [0.15, 0.115, 0.090],
+    [0.38, 0.070, 0.055], [0.50, 0.020, 0.018]
+  ], 0.85, 8), specColor(HULL2), false);
   for (const s of [1, -1]) {
-    addCyl(T, s * 0.185, -0.005, -0.30, 0.055, 0.34, hull2, false);
-    addCyl(T, s * 0.185, -0.005, -0.475, 0.042, 0.10, specColor(ION), true);
+    addBox(T, s * 0.20, 0, 0.14, 0.16, 0.06, 0.28, specColor(HULL), 0);
+    addBox(T, s * 0.20, 0.02, 0.30, 0.10, 0.04, 0.10, specColor(DARK), 0);
+    bell(T, s * 0.07, -0.01, -0.46, 0.038);
   }
-  // cockpit canopy
-  const cp = new THREE.SphereGeometry(1, 10, 8);
-  cp.scale(0.075, 0.055, 0.15);
-  cp.translate(0, 0.150, 0.20);
-  addGeo(T, cp, canopy, false);
-  cp.dispose();
+  addFin(T, [[-0.42, 0.03], [-0.30, 0.16], [-0.22, 0.16], [-0.18, 0.03]], 0.020, specColor(DARK), 0);
+  canopy(T, 0, 0.085, 0.20, [0.05, 0.04, 0.11]);
+  navLights(T, 0.28, 0.26);
+}
+// bombers: blunt-nosed mantas with a glowing dorsal spine
+function bomberHull(T) {
+  addGeo(T, loftHull([
+    [-0.45, 0.150, 0.055], [-0.10, 0.210, 0.075], [0.20, 0.170, 0.065],
+    [0.42, 0.100, 0.045], [0.50, 0.055, 0.028]
+  ], 1.25, 8), specColor(DARK), false);
+  addBox(T, 0, 0.070, -0.05, 0.030, 0.014, 0.50, specColor(ION), 1);
+  addBox(T, 0, -0.06, 0.10, 0.08, 0.04, 0.30, specColor(SAIL), 0);
+  for (const s of [1, -1]) {
+    addFin(T, [[-0.40, 0.00], [-0.30, 0.15], [-0.21, 0.15], [-0.17, 0.00]], 0.020, specColor(HULL2), s * 0.13);
+    bell(T, s * 0.08, -0.02, -0.46, 0.040);
+  }
+  navLights(T, 0.21, -0.05);
+}
+// pathfinders: slim core, four radial engine pods, forward sensor dish
+function pathHull(T) {
+  addGeo(T, loftHull([
+    [-0.45, 0.060, 0.050], [-0.10, 0.085, 0.070], [0.20, 0.070, 0.060],
+    [0.42, 0.040, 0.030], [0.50, 0.015, 0.012]
+  ], 0.9, 8), specColor(HULL), false);
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.15, 0, -0.06, 0.16, 0.022, 0.05, specColor(MET), 0);
+    addCyl(T, s * 0.26, 0, -0.06, 0.048, 0.32, specColor(HULL2), false);
+    bell(T, s * 0.26, 0, -0.24, 0.034);
+    addBox(T, 0, s * 0.13, -0.06, 0.022, 0.14, 0.05, specColor(MET), 0);
+    addCyl(T, 0, s * 0.22, -0.06, 0.048, 0.32, specColor(HULL2), false);
+    bell(T, 0, s * 0.22, -0.24, 0.034);
+  }
+  canopy(T, 0, 0.055, 0.24, [0.045, 0.035, 0.09]);
+  const dish = new THREE.SphereGeometry(1, 10, 8);
+  dish.scale(0.055, 0.055, 0.020);
+  dish.translate(0, 0.02, 0.40);
+  addGeo(T, dish, specColor(MET), false);
+  dish.dispose();
+  addBox(T, 0, 0.09, 0.24, 0.04, 0.04, 0.04, specColor(GRN), 1);
+  navLights(T, 0.26, -0.06);
+}
+// cruisers: long hull, dorsal spine, stern block, twin nacelles
+function cruiserHull(T) {
+  addGeo(T, loftHull([
+    [-0.50, 0.160, 0.130], [-0.32, 0.210, 0.160], [0.00, 0.195, 0.145],
+    [0.26, 0.145, 0.110], [0.50, 0.045, 0.035]
+  ], 0.9, 8), specColor(HULL), false);
+  addBox(T, 0, 0.170, -0.05, 0.070, 0.080, 0.60, specColor(HULL2), 0);
+  addBox(T, 0, 0.030, -0.42, 0.240, 0.220, 0.20, specColor(DARK), 0);
+  winStrip(T, 0, 0.215, -0.05, 0.030, 0.010, 0.45);
+  for (const s of [1, -1]) {
+    addCyl(T, s * 0.22, -0.02, -0.32, 0.070, 0.36, specColor(HULL2), false);
+    bell(T, s * 0.22, -0.02, -0.50, 0.050);
+  }
+  canopy(T, 0, 0.150, 0.24, [0.07, 0.050, 0.13]);
+  navLights(T, 0.20, 0.30);
+}
+// destroyers: boxy core with heavy side sponsons and a top turret
+function destroyHull(T) {
+  addGeo(T, loftHull([
+    [-0.48, 0.170, 0.135], [-0.20, 0.220, 0.170], [0.15, 0.187, 0.153],
+    [0.40, 0.100, 0.085], [0.50, 0.034, 0.027]
+  ], 1.6, 6), specColor(HULL2), false);
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.34, 0, -0.02, 0.20, 0.28, 0.52, specColor(DARK), 0);
+    addBox(T, s * 0.34, 0.03, 0.28, 0.14, 0.10, 0.20, specColor(MET), 0);
+    winStrip(T, s * 0.445, 0.03, -0.02, 0.008, 0.04, 0.36);
+    bell(T, s * 0.14, 0, -0.47, 0.050);
+  }
+  addBox(T, 0, 0.20, 0.10, 0.11, 0.08, 0.18, specColor(MET), 0);
+  addCyl(T, 0, 0.20, 0.32, 0.024, 0.26, specColor(MET), false);
+  navLights(T, 0.34, 0.24);
+}
+// battlecruisers: modular industrial hulls with stacked superstructures
+function bcHull(T) {
+  addGeo(T, loftHull([
+    [-0.50, 0.176, 0.144], [-0.30, 0.224, 0.176], [0.10, 0.208, 0.160],
+    [0.35, 0.144, 0.112], [0.50, 0.048, 0.038]
+  ], 1.5, 8), specColor(HULL2), false);
+  addBox(T, 0, 0.210, 0.10, 0.14, 0.11, 0.20, specColor(HULL), 0);
+  addBox(T, 0, 0.230, -0.10, 0.16, 0.13, 0.24, specColor(HULL), 0);
+  addBox(T, 0, 0.245, -0.32, 0.18, 0.15, 0.22, specColor(DARK), 0);
+  winStrip(T, 0, 0.240, 0.201, 0.08, 0.025, 0.008);
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.26, -0.03, -0.15, 0.11, 0.12, 0.36, specColor(HULL), 0);
+    winStrip(T, s * 0.316, -0.03, -0.15, 0.008, 0.03, 0.26);
+    bell(T, s * 0.26, -0.03, -0.34, 0.045);
+    bell(T, s * 0.12, -0.06, -0.49, 0.048);
+  }
+  bell(T, 0, 0.05, -0.49, 0.048);
+  canopy(T, 0, 0.160, 0.30, [0.06, 0.045, 0.12]);
+  navLights(T, 0.30, 0.10);
+}
+// battleships: low-slung grey spears with segmented dorsal ridges
+function battleshipHull(T) {
+  addGeo(T, loftHull([
+    [-0.50, 0.153, 0.108], [-0.34, 0.207, 0.144], [0.00, 0.225, 0.153],
+    [0.30, 0.171, 0.117], [0.50, 0.032, 0.022]
+  ], 0.8, 8), specColor(MET), false);
+  addBox(T, 0, 0.150, 0.18, 0.07, 0.045, 0.26, specColor(HULL2), 0);
+  addBox(T, 0, 0.145, -0.02, 0.085, 0.05, 0.30, specColor(HULL2), 0);
+  addBox(T, 0, 0.135, -0.26, 0.10, 0.055, 0.30, specColor(HULL2), 0);
+  addBox(T, 0, -0.130, -0.05, 0.09, 0.045, 0.56, specColor(DARK), 0);
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.10, 0.03, 0.34, 0.035, 0.035, 0.20, specColor(MET), 0);
+    bell(T, s * 0.10, -0.03, -0.50, 0.048);
+    bell(T, s * 0.18, -0.03, -0.46, 0.036);
+  }
+  canopy(T, 0, 0.185, 0.10, [0.055, 0.04, 0.10]);
+  navLights(T, 0.10, 0.42);
+}
+// reapers: faceted stealth wedges, diamond cross-section, red glow slits
+function reaperHull(T) {
+  addGeo(T, loftHull([
+    [-0.50, 0.190, 0.060], [-0.18, 0.225, 0.075], [0.15, 0.160, 0.055],
+    [0.50, 0.012, 0.008]
+  ], 1.6, 4), specColor(HULL2), false);
+  addFin(T, [[-0.45, 0.02], [-0.25, 0.14], [-0.12, 0.14], [-0.05, 0.02]], 0.024, specColor(HULL2), 0);
+  for (const s of [1, -1]) addBox(T, s * 0.07, 0.055, -0.28, 0.014, 0.012, 0.20, specColor(RED), 1);
+  addBox(T, 0, 0, -0.495, 0.22, 0.04, 0.025, specColor(0xff4444), 1);
+  navLights(T, 0.18, 0.10);
+}
+// small cargo: ribbed pod haulers with teal bells
+function podHull(T) {
+  addGeo(T, loftHull([
+    [-0.50, 0.135, 0.135], [-0.44, 0.190, 0.190], [-0.36, 0.160, 0.160],
+    [-0.28, 0.195, 0.195], [-0.18, 0.165, 0.165], [-0.08, 0.200, 0.200],
+    [0.02, 0.170, 0.170], [0.12, 0.210, 0.210], [0.24, 0.165, 0.165],
+    [0.38, 0.110, 0.110], [0.50, 0.050, 0.050]
+  ], 1.0, 10), specColor(HULL), false);
+  addFin(T, [[-0.46, 0.02], [-0.36, 0.14], [-0.28, 0.14], [-0.24, 0.02]], 0.020, specColor(DARK), 0);
+  for (const s of [1, -1]) bell(T, s * 0.09, 0, -0.50, 0.050);
+  winStrip(T, 0, 0.200, 0.18, 0.03, 0.012, 0.08);
+  navLights(T, 0.18, 0.24);
+}
+// large cargo: container trains strung on a spine
+function trainHull(T) {
+  addGeo(T, loftHull([
+    [-0.50, 0.075, 0.075], [-0.20, 0.105, 0.105], [0.20, 0.090, 0.090],
+    [0.42, 0.060, 0.060], [0.50, 0.022, 0.022]
+  ], 1.0, 8), specColor(MET), false);
+  const cont = [0xb0563a, ACC2, 0x4a8f5a, 0x8f8a3a];
+  const zs = [0.26, 0.04, -0.18, -0.40];
+  for (let i = 0; i < 4; i++) addBox(T, 0, 0.14, zs[i], 0.18, 0.15, 0.24, specColor(cont[i]), 0);
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.14, -0.03, 0.10, 0.08, 0.10, 0.38, specColor(HULL2), 0);
+    bell(T, s * 0.11, -0.03, -0.50, 0.048);
+  }
+  addBox(T, 0, 0.08, 0.40, 0.13, 0.10, 0.14, specColor(HULL), 0);
+  winStrip(T, 0, 0.09, 0.471, 0.08, 0.03, 0.008);
+  bell(T, 0, 0.08, -0.50, 0.040);
+  navLights(T, 0.17, 0.26);
+}
+// colony ships: habitat saucers with a glowing rim band and dock prongs
+function saucerHull(T) {
+  addGeo(T, loftHull([
+    [-0.35, 0.160, 0.070], [-0.12, 0.250, 0.100], [0.12, 0.240, 0.095],
+    [0.32, 0.150, 0.060], [0.50, 0.050, 0.022]
+  ], 1.3, 12), specColor(HULL), false);
+  const rim = new THREE.TorusGeometry(0.235, 0.012, 6, 24);
+  rim.rotateX(Math.PI / 2);
+  rim.translate(0, 0, -0.02);
+  addGeo(T, rim, specColor(0x7fe0a8), true);
+  rim.dispose();
+  const dome = new THREE.SphereGeometry(1, 10, 8);
+  dome.scale(0.10, 0.06, 0.12);
+  dome.translate(0, 0.085, -0.05);
+  addGeo(T, dome, specColor(HULL2), false);
+  dome.dispose();
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2 + Math.PI / 4;
+    winStrip(T, Math.cos(a) * 0.22, 0, Math.sin(a) * 0.22 - 0.02, 0.03, 0.015, 0.03);
+  }
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.06, 0, 0.36, 0.02, 0.02, 0.16, specColor(MET), 0);
+    bell(T, s * 0.10, 0, -0.36, 0.045);
+  }
+  bell(T, 0, 0.06, -0.34, 0.040);
+  navLights(T, 0.24, 0.05);
+}
+// recyclers: claw tugs — open prongs, cluttered deck, amber scoop
+function clawHull(T) {
+  addGeo(T, loftHull([
+    [-0.45, 0.160, 0.144], [-0.15, 0.208, 0.176], [0.10, 0.176, 0.144],
+    [0.30, 0.112, 0.096], [0.42, 0.080, 0.064]
+  ], 1.4, 8), specColor(HULL2), false);
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.18, -0.03, 0.32, 0.07, 0.14, 0.30, specColor(MET), 0);
+    addBox(T, s * 0.10, -0.03, 0.46, 0.055, 0.09, 0.12, specColor(MET), 0);
+  }
+  addBox(T, 0, 0.03, 0.30, 0.10, 0.08, 0.12, specColor(ENG), 1);
+  addBox(T, 0, 0.180, -0.15, 0.13, 0.08, 0.17, specColor(DARK), 0);
+  for (const s of [1, -1]) {
+    addBox(T, s * 0.09, 0.165, 0.02, 0.065, 0.065, 0.12, specColor(MET), 0);
+    bell(T, s * 0.12, 0, -0.46, 0.050);
+  }
+  navLights(T, 0.20, 0.10);
 }
 function merchHull(T) {
   const hull = specColor(HULL), hull2 = specColor(HULL2), dark = specColor(DARK),
@@ -1807,15 +2044,14 @@ function makeLayout(orbits) {
   return { layout, n };
 }
 function buildShipGeo(type) {
-  const kind = SHIP_KIND[type];
   const T = newT();
-  if (kind === 'war') warHull(T);
-  else if (kind === 'merch') merchHull(T);
-  else {
+  const build = SHIP_BUILD[type];
+  if (!build) {
     const specs = MODELS[type] || FALLBACK;
     for (const sp of specs) addBox(T, sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], specColor(sp[6]), !!sp[7]);
     return { body: finishT(T, false), glow: T.gi.length ? finishT(T, true) : null };
   }
+  build(T);
   // the hulls are modelled at unit length: scale to fleet units
   const s = SHIP_LEN[type];
   for (let i = 0; i < T.p.length; i++) T.p[i] *= s;
@@ -2056,6 +2292,20 @@ function frame() {
   // and drift on their own through the wind-belt shader scroll
   planetGroup.rotation.y = spin0 + t * TAU / Math.max(1, P.daylen);
   uWindTime.value = t;
+  // the volume shader works in the CLOUD MESH's own object space. The shell is
+  // parked by CLOUD_PARK inside planetGroup, so spinning the group into object
+  // space is not enough — sun and camera need the mesh's full inverse world
+  // transform (spin AND park), or the day-side clouds light up like the night
+  // side and read as a grey film (reused scratch objects, no per-frame garbage)
+  if (CLOUD_MAT && cloudA) {
+    cloudA.updateWorldMatrix(true, false);
+    cloudA.getWorldQuaternion(_q1).invert();
+    _v1.set(SUN.x, SUN.y, SUN.z).applyQuaternion(_q1);
+    CLOUD_MAT.uniforms.uSunObj.value.copy(_v1);
+    _v1.copy(camera.position);
+    cloudA.worldToLocal(_v1);
+    CLOUD_MAT.uniforms.uCamObj.value.copy(_v1);
+  }
 
   // fleet + flyers + moons: each fleet flies rigidly as one formation
   for (const grp of fleetGroups) {
