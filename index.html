@@ -1088,20 +1088,15 @@ let cloudGlow = null;             // city-light haze under the clouds at night
 let CLOUD_TEX = null;             // painted once per planet, shared by every shell
 const uWindTime = { value: 0 };   // seconds; one shared uniform drives all belts
 
-// GLSL: zonal wind belts in UV-units/second as a function of latitude in
-// degrees. Earth-like shape: trade easterlies (westward) in the tropics,
-// westerlies peaking mid-latitudes, polar easterlies up high, on top of a
-// shared rigid drift. The belt DIFFERENTIAL stays tiny on purpose: zonal
-// shear stretches a weather system into filaments at any rate you can
-// actually watch, so the belts only shear over minutes, not seconds.
+// GLSL: cloud drift in UV-units/second. A single RIGID drift, for every
+// latitude: a uniform u-scroll is a rigid rotation about the pole, so weather
+// systems keep their shape forever and simply flow. Any latitude-dependent
+// differential (zonal wind belts) shears a system into spaghetti filaments
+// given enough minutes — the owner has complained about that twice, so the
+// belts are gone, not merely weakened.
 const WIND_GLSL = `
 float windBelt(float latDeg) {
-  float aw = abs(latDeg);
-  float drift = 0.0012;
-  float trade = -0.0006 * (1.0 - smoothstep(8.0, 28.0, aw));
-  float west  =  0.0011 * smoothstep(28.0, 45.0, aw) * (1.0 - smoothstep(58.0, 72.0, aw));
-  float polar = -0.0005 * smoothstep(60.0, 75.0, aw);
-  return drift + trade + west + polar;
+  return 0.0012;
 }`;
 
 // The shells carry their own scrolled UV varying (vWindUv) built from the raw
@@ -1123,13 +1118,18 @@ function windVert(tex) {
         '\tvWindUv.x -= uWindTime * windBelt((uv.y - 0.5) * 180.0);\n');
   };
 }
-// Volumetric cumulus without a raymarch: three parallax depth layers are
-// composited front-to-back per fragment on the shell. Deeper layers shift
-// against the view tilt (parallax when you orbit), grazing angles get a long
-// optical path (thick bright limbs), and the baked crown shading plus the
-// sun dot self-shade each layer. Sampling stays on the same smooth scrolled
-// vWindUv the flat shader used, so mips, wraps and seams behave exactly as
-// they always did; and with no vertex displacement the shell cannot boil.
+// Volumetric cumulus: the shell is only a ray target. The fragment shader
+// marches the view ray through the cloud band (R*1.02 .. R*1.10) in the
+// mesh's object space and accumulates front-to-back: per-step optical depth
+// scaled by step length (grazing limbs read as thick slabs for free), a
+// sun-direction occlusion tap per step for self-shadowing, baked crown
+// shading for relief, and a static blue-noise dither with no time term so
+// nothing shimmers. Sampling uses textureLod at a distance-derived lod: the
+// march hits ten disjoint uv points per fragment, where derivative-driven mip
+// selection is meaningless and previously smeared the whole layer into a
+// grey sheet; fract() keeps the scrolled u inside [0,1) so the atan branch
+// cut never leaks into sampler clamping. No vertex displacement anywhere:
+// the shell cannot boil or vibrate.
 function makeCloudMat(tex, R) {
   return new THREE.ShaderMaterial({
     transparent: true, depthWrite: false,
@@ -1137,53 +1137,88 @@ function makeCloudMat(tex, R) {
       uCloudTex: { value: tex },
       uCamObj: { value: new THREE.Vector3(0, 0, 1) },
       uSunObj: { value: new THREE.Vector3(0, 1, 0) },
+      uRo: { value: R * 1.10 },
+      uRi: { value: R * 1.02 },
       uWindTime
     },
     vertexShader: `
-      uniform float uWindTime;
       varying vec3 vObj;
-      varying vec2 vWindUv;
-      ${WIND_GLSL}
       void main() {
         vObj = position;
-        vWindUv = uv;
-        vWindUv.x -= uWindTime * windBelt((uv.y - 0.5) * 180.0);
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }`,
     fragmentShader: `
       uniform sampler2D uCloudTex;
       uniform vec3 uCamObj, uSunObj;
+      uniform float uRo, uRi, uWindTime;
       varying vec3 vObj;
-      varying vec2 vWindUv;
+      const float TAU = 6.28318530718, PI = 3.14159265359;
+      ${WIND_GLSL}
+      vec2 cloudUv(vec3 d) {
+        float lat = asin(clamp(d.y, -1.0, 1.0));
+        return vec2(fract(atan(d.z, -d.x) / TAU - uWindTime * windBelt(0.0)),
+                    1.0 - acos(clamp(d.y, -1.0, 1.0)) / PI);
+      }
+      vec4 sampleCloud(vec3 p) {
+        return textureLod(uCloudTex, cloudUv(p / length(p)),
+                          clamp(1.0 + log2(length(uCamObj) / 287.0), 0.5, 4.0));
+      }
+      float hash12(vec2 p) {
+        vec3 q = fract(vec3(p.xyx) * 0.1031);
+        q += dot(q, q.yzx + 33.33);
+        return fract((q.x + q.y) * q.z);
+      }
       void main() {
-        vec3 N = normalize(vObj);
-        vec3 V = normalize(vObj - uCamObj);
-        // optical depth: head-on sees one deck, grazing sees the limb slab
-        float op = clamp(1.0 / (0.30 + 0.70 * abs(dot(N, V))), 1.0, 3.2);
-        // view tilt expressed in local east/north, as a uv-space parallax
-        vec3 E = normalize(cross(vec3(0.0, 1.0, 0.0), N) + vec3(1e-5, 0.0, 0.0));
-        vec3 Nn = cross(N, E);
-        vec2 tg = vec2(dot(V, E), dot(V, Nn));
-        float sun = max(dot(N, normalize(uSunObj)), 0.0);
+        vec3 ro = vObj;
+        vec3 rd = normalize(vObj - uCamObj);
+        // chord through the band: enter at the fragment (outer sphere), leave
+        // at the inner sphere if the chord reaches it, else outer exit
+        float b = dot(ro, rd);
+        float tEnd = -2.0 * b;
+        float disc = b * b - (dot(ro, ro) - uRi * uRi);
+        if (disc > 0.0) {
+          float tIn = -b - sqrt(disc);
+          if (tIn > 0.0 && tIn < tEnd) tEnd = tIn;
+        }
+        if (tEnd <= 0.0) discard;
+        vec3 sd = normalize(uSunObj);
         vec3 acc = vec3(0.0);
         float T = 1.0;
-        for (int k = 0; k < 3; k++) {
-          float fk = float(k);
-          // parallax: each deeper deck sits further in, shifted by view tilt
-          vec2 uv = vWindUv + tg * (0.004 + 0.007 * fk);
-          vec4 s = texture2D(uCloudTex, uv);
+        float jit = hash12(gl_FragCoord.xy);   // static dither: no shimmer
+        // optical depth per step: step length over band thickness, capped so
+        // grazing tangents thicken the limb without ring-ing the whole planet.
+        // A tangent chord is ~10 band-thicknesses long and always crosses some
+        // system, so grazing views also get their extinction pulled down by the
+        // view-grazing factor; the disc interior keeps full volume weight.
+        float fac = abs(dot(normalize(vObj), rd));
+        float k = (min(tEnd, 1.8 * (uRo - uRi)) / 8.0) / (uRo - uRi) * 3.6;
+        for (int i = 0; i < 8; i++) {
+          vec3 p = ro + rd * ((float(i) + jit) / 8.0 * tEnd);
+          vec4 s = sampleCloud(p);
           // crisp wisp cutoff: thin haze contributes nothing, mid density
-          // reaches full weight so decks read white instead of grey film
-          float w = smoothstep(0.10, 0.38, s.a);
-          float sig = w * op * (0.30 + 0.11 * fk);
-          float crown = 0.40 + 0.80 * s.r;      // baked crown/base shading
-          float lit = (0.10 + 0.90 * sun) * crown;
+          // reaches full weight so decks read white instead of grey smoke
+          float w = smoothstep(0.10, 0.35, s.a);
+          if (w <= 0.001) continue;
+          // self-shadow: occlusion tap marched toward the sun
+          vec3 q = p + sd * uRo * 0.045;
+          float sh = sampleCloud(q).a;
+          float sun = max(dot(normalize(p), sd), 0.0);
+          float crown = 0.50 + 1.00 * s.r;     // baked crown/base shading
+          float lit = (0.20 + 1.25 * sun) * crown
+                    * (1.0 - 0.65 * smoothstep(0.10, 0.60, sh));
+          float sig = w * k;
           acc += T * sig * vec3(1.0, 0.99, 0.97) * lit;
           T *= 1.0 - sig;
           if (T < 0.02) break;
         }
         if (T > 0.985) discard;
-        gl_FragColor = vec4(acc, 1.0 - T);
+        // fade the whole contribution out near the silhouette: a tangent chord
+        // is several band-thicknesses long and always crosses some system,
+        // which otherwise rings the planet with a hard speckled limb. The view
+        // grazing factor crosses 0.5 well inside the disc edge, so the fade
+        // window lives there, not at the outermost pixels.
+        float fade = smoothstep(0.45, 0.78, fac);
+        gl_FragColor = vec4(acc * fade, (1.0 - T) * fade);
       }`
   });
 }
@@ -1540,16 +1575,14 @@ function buildPlanetMeshes(world) {
   scene.add(atmo);
 
   // --- clouds / weather: ONE cumulus shell that behaves like Earth's air -----
-  // The shell rides with the planet (it lives in planetGroup) and drift comes
-  // from the shader: every latitude band scrolls at its own zonal-wind speed —
-  // trade easterlies near the equator, strong westerlies mid-latitudes, polar
-  // easterlies up high — but the belts are weak and share a rigid drift, so
-  // systems move like weather instead of being sheared into filaments.
-  // Density is painted at 4096×2048 (4× the pixels of the old layer); the
-  // fragment shader composites three parallax depth decks front-to-back with
-  // limb-length optical depth and baked crown shading, so the cumulus reads
-  // as a volume with thickness and relief — and with no vertex displacement
-  // the shell can never boil or vibrate.
+  // The shell rides with the planet (it lives in planetGroup); drift is one
+  // rigid longitude scroll for every latitude, so weather systems keep their
+  // shape forever and simply flow — zonal shear would shred them into
+  // filaments given enough minutes. Density is painted at 4096×2048 (4× the
+  // pixels of the old layer). The fragment shader raymarches the band as a
+  // real volume (self-shadowed steps, thick grazing limbs, parallax when you
+  // orbit), and with no vertex displacement the shell can never boil or
+  // vibrate.
   const cloudTex = CLOUD_TEX;
   cloudA = new THREE.Mesh(
     new THREE.SphereGeometry(world.R * 1.10, 160, 80),

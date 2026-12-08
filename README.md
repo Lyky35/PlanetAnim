@@ -173,28 +173,31 @@ POST-SPEC UPDATES (owner direction, after the first release)
   88.69) at size 288 — ~2.0·R from the centre, and that distance IS the
   default zoom (it scales with ?size). ?cam= still overrides it.
 - Earth-like air currents (owner pass): the weather is ONE cumulus shell that
-  rides inside the planet group, and its motion is no longer a rigid spin
-  offset — every latitude band scrolls through the cloud UVs at its own zonal
-  wind speed (trade easterlies in the tropics, westerlies mid-latitudes, polar
-  easterlies up high). The belts are deliberately weak and share a rigid
-  drift: strong differential shear shredded every system into spaghetti
-  filaments within seconds, so motion stays visible without destroying it.
-  Density is painted at 4096×2048 (4× the pixels of the old layer). The
-  shadow-casting depth pass samples the identical scrolled field, keeping
-  dappled shadows welded to the moving puffs, and the night city-light haze
-  scrolls with the same belts.
+  rides inside the planet group, and its motion is ONE rigid longitude scroll
+  for every latitude. Zonal wind belts (trade/westerly/polar shear) were tried
+  twice and removed for good: any latitude-dependent differential shears a
+  system into spaghetti filaments within minutes of watching, and the owner
+  asked twice for clouds that keep their shape and simply flow. A uniform
+  u-scroll is a rigid rotation about the pole, so systems translate forever
+  without stretching. Density is painted at 4096×2048 (4× the pixels of the
+  old layer). The shadow-casting depth pass samples the identical scrolled
+  field, keeping dappled shadows welded to the moving puffs, and the night
+  city-light haze scrolls with the same drift.
 - Volumetric cumulus, no boil (owner pass): the old shell displaced its
   vertices outward along the scrolled field, and the moving field boiling
   under a 160×80 vertex grid made the whole layer vibrate; displacement is
-  gone. Instead the fragment shader composites three parallax depth decks
-  front-to-back per fragment — deeper decks shift against the view tilt, so
-  orbiting the planet reads as thickness — with optical depth that grows at
-  grazing limbs, baked crown/base shading for relief, and a static blue-noise
-  dither (no time term, so no shimmer). Sun and camera enter the shader in
-  the cloud mesh's own object space (spin AND the weather park rotation),
-  which is what kept day-side clouds lighting up like night-side ones.
-  Bloom's threshold sits above day-side cloud luminance so sunlit cumulus
-  cannot bleed a grey skirt over the disc.
+  gone. The fragment shader now raymarches the band (R*1.02..R*1.10) as a
+  real volume: eight front-to-back steps with per-step optical depth scaled
+  by step length, a sun-direction occlusion tap per step for self-shadowing,
+  baked crown shading for relief, and a static blue-noise dither with no time
+  term so nothing shimmers. Sampling uses textureLod at a distance-derived
+  lod — the march hits disjoint uv points per fragment, where derivative mip
+  selection smears the layer into a grey sheet — and the contribution fades
+  out near the silhouette, where tangent chords several band-thicknesses long
+  always cross some system and would otherwise ring the planet with a hard
+  speckled limb. Sun and camera enter the shader in the cloud mesh's own
+  object space (spin AND the weather park rotation). Bloom's threshold sits
+  above day-side cloud luminance so sunlit cumulus cannot bleed a grey skirt.
 - Weather systems, not noodles (owner complaint): thresholding a zero-mean
   fbm near its mean percolates into a filament lattice. Density is gated by
   a low-frequency coverage mask, so clear subtropical deserts open between
