@@ -48,7 +48,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { createNoise2D } from 'simplex-noise';
+import { createNoise2D, createNoise3D } from 'simplex-noise';
 
 // ---------------------------------------------------------------------------
 // URL parameters (everything world-affecting comes from the URL, like SEED)
@@ -145,10 +145,19 @@ async function buildWorld(P, createNoise2D, onProgress) {
   // count small — a few big landmasses, not an archipelago. Mid/high octaves
   // are what shred a continent into islands, so they stay out of this field.
   function contField(nx, ny, nz) {
-    const wx = nx + 0.32 * sphereNoise(nx, ny, nz, 1.1, nD);
-    const wy = ny + 0.32 * sphereNoise(nx, ny, nz, 1.3, nD);
-    const wz = nz + 0.32 * sphereNoise(nx, ny, nz, 1.7, nD);
-    return fbm(wx, wy, wz, 1.2, nA, 2);
+    const wx = nx + 0.35 * sphereNoise(nx, ny, nz, 1.1, nD);
+    const wy = ny + 0.35 * sphereNoise(nx, ny, nz, 1.3, nD);
+    const wz = nz + 0.35 * sphereNoise(nx, ny, nz, 1.7, nD);
+    const c0 = fbm(wx, wy, wz, 1.05, nA, 2);
+    // Coastal fracturing: mid-frequency noise bites ONLY near sea level, so
+    // coastlines gain bays, peninsulas and inland seas — real-continent
+    // complexity — while the mass itself stays one connected body (the mask
+    // kills the fracturing offshore, so no archipelago shreds the coast).
+    const coast = 1 - smoothstep(0.03, 0.14, Math.abs(c0));
+    const inland = smoothstep(-0.02, 0.06, c0);
+    return c0 + 0.075 * fbm(nx, ny, nz, 4.2, nC, 2) * coast
+              + 0.02 * fbm(nx, ny, nz, 7.5, nC, 2) * coast
+              + 0.022 * fbm(nx, ny, nz, 2.6, nD, 2) * inland;
   }
   // Adaptive sea level: sample the continent field on a FIXED Fibonacci sphere
   // and take the 60th percentile, so every seed gets ~40% land in a few big
@@ -516,6 +525,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
   }
   // ground level (in site-k units) under a tangent offset (i, j)
   function groundK(s, i, j) {
+    i *= BS; j *= BS;
     const px = s.A[0] + s.rx * i + s.fx * j;
     const py = s.A[1] + s.ry * i + s.fy * j;
     const pz = s.A[2] + s.rz * i + s.fz * j;
@@ -524,6 +534,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
   }
   // k = centre height above the site base; parts sink ~0.5-1 into the ground
   function addPart(s, i, j, k, shape, sx, sy, sz, mat, col, tilt) {
+    i *= BS; j *= BS; k *= BS; sx *= BS; sy *= BS; sz *= BS;   // structure scale
     parts.push({ s: s.id, i, j, k, shape, sx, sy, sz, mat, col, tilt: tilt || 0 });
     const tk = k + sy * 0.5;
     const tx = s.A[0] + s.rx * i + s.fx * j + s.ux * tk;
@@ -552,6 +563,8 @@ async function buildWorld(P, createNoise2D, onProgress) {
   const budgetPer = Math.max(24, 4 * Math.PI * R * R / P.size);
   // structure heights grow with the planet so towers keep reaching into space
   const HSZ = clamp(P.size / 400, 0.5, 0.9);      // heights stay modest vs the radius
+  const BS = 0.55;                                // structure scale: cities read as
+                                                  // city-states on continental masses
 
   const clusters = [];        // city/factory clusters (small shields attach here)
   const shields = [];         // {x,y,z, nx,ny,nz, r, kind, phase}
@@ -676,11 +689,12 @@ async function buildWorld(P, createNoise2D, onProgress) {
         const g2 = groundK(s, ci, cj);
         const ch = (6 + Math.floor(rng() * 5)) * HSZ;
         addPart(s, ci, cj, g2 - 0.3 + (ch + 1) / 2, 'cyl', 1.15, ch + 1, 1.15, 'plain', 'chimney');
-        const tk = g2 + ch + 0.8;
+        const tk = (g2 + 1.5 * (ch + 1) - 0.3) * BS;      // chimney top in world units
+        const ci2 = ci * BS, cj2 = cj * BS;
         smokeStacks.push({
-          x: s.A[0] + s.rx * ci + s.fx * cj + s.ux * tk,
-          y: s.A[1] + s.ry * ci + s.fy * cj + s.uy * tk,
-          z: s.A[2] + s.rz * ci + s.fz * cj + s.uz * tk,
+          x: s.A[0] + s.rx * ci2 + s.fx * cj2 + s.ux * tk,
+          y: s.A[1] + s.ry * ci2 + s.fy * cj2 + s.uy * tk,
+          z: s.A[2] + s.rz * ci2 + s.fz * cj2 + s.uz * tk,
           nx: s.dx, ny: s.dy, nz: s.dz
         });
       }
@@ -868,7 +882,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
         genShieldSpire(c.s, false);
         shields.push({ x: c.s.A[0] + c.s.ux, y: c.s.A[1] + c.s.uy, z: c.s.A[2] + c.s.uz,
           nx: c.s.dx, ny: c.s.dy, nz: c.s.dz,
-          r: c.half * 1.35 + 5, kind: 'small', phase: rng() * TAU });
+          r: (c.half * 1.35 + 5) * BS, kind: 'small', phase: rng() * TAU });
       }
     }
     const nBig = 1 + (rng() < 0.5 ? 1 : 0);
@@ -1067,6 +1081,7 @@ const atmoMat = new THREE.ShaderMaterial({
     }`
 });
 let atmo = null;   // sized once the world exists
+let cloudA = null, cloudB = null;   // weather shells, sized once the world exists
 // --- voxel box accumulator (ships are built from coloured boxes) ------------
 const CUBE_F = [
   { n: [1, 0, 0],  c: [[.5, -.5, .5], [.5, -.5, -.5], [.5, .5, -.5], [.5, .5, .5]] },
@@ -1383,6 +1398,48 @@ function buildPlanetMeshes(world) {
 
   atmo = new THREE.Mesh(new THREE.SphereGeometry(world.R * 1.16, 48, 32), atmoMat);
   scene.add(atmo);
+
+  // --- clouds / weather: two seeded equirectangular alpha shells. The cumulus
+  // layer rides a little faster than the spin and the high cirrus shears the
+  // other way, so weather visibly drifts against the surface; both are lit by
+  // the fixed sun, so the night side goes dark with city lights below.
+  const cloudTex = (() => {
+    const W = 1024, H = 512;
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(W, H);
+    const n3 = createNoise3D(mulberry32(P.seed ^ 0x9e6d3b));
+    for (let y = 0; y < H; y++) {
+      const lat = (0.5 - (y + 0.5) / H) * Math.PI;
+      const cl = Math.cos(lat), sl = Math.sin(lat);
+      for (let x = 0; x < W; x++) {
+        const lon = ((x + 0.5) / W) * TAU - Math.PI;
+        const dx = cl * Math.cos(lon), dy = sl, dz = cl * Math.sin(lon);
+        let f = 2.2, amp = 1, tot = 0, a = 0;
+        for (let o = 0; o < 4; o++) { a += amp * n3(dx * f + 7.3, dy * f, dz * f - 3.1); tot += amp; amp *= 0.5; f *= 2.03; }
+        let d = smoothstep(0.05, 0.40, a / tot);           // crisp cloud systems
+        d *= 1 - smoothstep(0.86, 1, Math.abs(dy));        // thin polar caps
+        const g = Math.round(d * 255);
+        const i4 = (y * W + x) * 4;
+        img.data[i4] = g; img.data[i4 + 1] = g; img.data[i4 + 2] = g; img.data[i4 + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+  })();
+  cloudA = new THREE.Mesh(
+    new THREE.SphereGeometry(world.R * 1.10, 96, 48),
+    new THREE.MeshLambertMaterial({ color: 0xffffff, alphaMap: cloudTex, transparent: true, depthWrite: false, opacity: 0.9 }));
+  const cloudTexB = cloudTex.clone();
+  cloudTexB.repeat.set(1.7, 1.15);
+  cloudB = new THREE.Mesh(
+    new THREE.SphereGeometry(world.R * 1.125, 64, 32),
+    new THREE.MeshLambertMaterial({ color: 0xeef4ff, alphaMap: cloudTexB, transparent: true, depthWrite: false, opacity: 0.3 }));
+  cloudB.rotation.z = 0.14;
+  scene.add(cloudA, cloudB);
 }
 
 // --- structures: every part instanced into its mat+shape group -----------------------
@@ -1679,6 +1736,12 @@ function frame() {
 
   // the planet is the only thing that spins
   planetGroup.rotation.y = spin0 + t * TAU / Math.max(1, P.daylen);
+  // weather drifts against the surface: cumulus rides a bit faster than the
+  // spin, the high cirrus shears slowly the other way
+  if (cloudA) {
+    cloudA.rotation.y = spin0 + t * TAU / (Math.max(1, P.daylen) * 1.3);
+    cloudB.rotation.y = spin0 - t * TAU / (Math.max(1, P.daylen) * 6) + 2.1;
+  }
 
   // fleet + flyers + moons: each fleet flies rigidly as one formation
   for (const grp of fleetGroups) {

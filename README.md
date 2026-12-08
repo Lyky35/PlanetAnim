@@ -144,3 +144,15 @@ POST-SPEC UPDATES (owner direction, after the first release)
 - Saved camera views: ?cam=x,y,z places the camera in planet-local coordinates
   (re-applied with the initial spin), and the "Copy view" button copies the
   full URL (seed / size / daylen / tod / cam) so any view can be revisited.
+- Real-continent scale pass (owner direction): continent frequency dropped to
+  f=1.05 so the globe carries a few huge masses, and coastal fracturing —
+  mid-frequency noise masked to near-sea-level — cuts bays, peninsulas and
+  inland seas into the coastlines without shredding the masses into
+  archipelagos. Structures were scaled down to match (BS = 0.55 applied to
+  every part offset, size and height): cities now read as city-states on
+  continents instead of sprawling over peninsulas.
+- Weather: two seeded equirectangular cloud shells (cumulus + shearing cirrus)
+  built from 3D simplex noise on the sphere direction — seamless, no polar
+  seam, thin polar caps. They drift against the spinning surface (one layer
+  faster, one slower the other way), are lit by the fixed sun so the night
+  side darkens with the city lights below, and sit above the tallest peaks.
