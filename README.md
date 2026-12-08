@@ -1,4 +1,4 @@
-Build "a spinning voxel planet": a huge living, procedurally generated planet, as one self-contained file named planet.html in the current working directory.
+Build "a spinning voxel planet": a huge living, procedurally generated planet, as one self-contained file named index.html in the current working directory.
 
 Ground Rules
 1) Work only inside the current working directory. Create exactly one file: ./index.html. Do not read, list, move, upload or change any other file on this computer, and do not assume any username, home folder, operating system or installed app.
@@ -33,6 +33,7 @@ The planet should go from lowest on poles to highest on equator.
 
 
 Each "count" should take specific amount thats provided in url, and calculate % of the planet based on size of the planet.
+Coverage rule: covered% = count / size * 100. Example: planet size 100 with 20 factories = 20% of the planet covered by them. Structure footprints are scaled so the placed structures cover that share of the surface.
 
 city = count
 solar plants = count
@@ -62,16 +63,18 @@ recycler = count
 spysat = count
 moon = count
 
+Multiple moons are allowed. Every orbiting object gets its own orbit shell radius (golden-angle spread + seeded jitter) and a seeded inclination, so orbits never overlap.
+
 LANDMARKS
 - Factories should be dense buildings that emit some smoke
 - It should be an imperial palace like planetary sci-fi capital
 - labs should be laboratories with some lightning around them
 - shipyards should spawn small crafts flying on the planet
-- small shield should be a visible green electromagnetic field from medium size spire like buildings, they should spawn in random areas on the planet.
+- small shield should be a visible green electromagnetic field from medium size spire like buildings. They are NOT placed randomly: they attach to existing buildings (city/factory clusters), picked with the seeded RNG.
 - large shield should be a visible blue electromagnetic field from large size spire like buildings and cover whole large swats of the planet in that blue bubbles.
 
 SKY, DAY & NIGHT
-- Gradient sky dome (SphereGeometry 2600, BackSide ShaderMaterial, fog false) with uniforms topColor, horizonColor, sunDir, sunColor, sunIntensity. Sun glow = sunColor*(pow(s,240)*1.7 + pow(s,14)0.3I + pow(s,3)0.09I).
+- Gradient sky dome (SphereGeometry 2600, BackSide ShaderMaterial, fog false) with uniforms topColor, horizonColor, sunDir, sunColor, sunIntensity. Sun glow = sunColor*(pow(s,240)*1.7 + pow(s,14)*0.3 + pow(s,3)*0.09).
 - Clock: DAY_LEN 180 s, start timeOfDay 0.30. ang = (timeOfDay − 0.25)*TAU; sunDir = normalize(cos(ang)*0.78, sin(ang), cos(ang)*0.42); day = smoothstep(−0.06, 0.20, sunDir.y); night = 1 − day; dusk = pow(clamp01(1 − |sunDir.y|/0.30), 1.4).
 Colours: top = mix(04070f, 2a63c8, day) toward 2a4a86 by dusk0.35; horizon = mix(0b1530, a9cdea, day) toward ffab6a by dusk0.85.
 - Sun: DirectionalLight, colour mix(ffa04d → fff3e0, elevation/0.5), intensity day2.6, shadow map 4096, PCFSoftShadowMap, orthographic box ±260, follows the camera target (snapped to 8-voxel steps so shadows don't swim). Moon: 9db4ff, intensity night0.5, no shadow. HemisphereLight 0.2 + day*0.75.

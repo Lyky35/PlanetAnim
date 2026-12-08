@@ -40,7 +40,9 @@ self-contained `./index.html`.
 - [ ] Simplex-noise terrain heightmap over the sphere; biome colouring from temp bands.
 - [ ] River carve pass.
 - [ ] Structure counts (`city`, `solar plants`, `fusion reactor`, `shipyard`, `lab`, `defense`)
-      taken from URL, converted to % of planet scaled by planet size.
+      taken from URL. Coverage rule (resolved): **covered% = count / size × 100** —
+      e.g. size 100 with 20 factories = 20% of the planet covered. Structure footprints are
+      scaled so placed structures cover that share of the surface.
 
 ## Phase 4 — Meshing & rendering
 - [ ] Voxel → mesh per chunk per colour bucket (InstancedMesh), frustum culling on
@@ -54,7 +56,9 @@ self-contained `./index.html`.
 - [ ] Imperial palace: planetary sci-fi capital.
 - [ ] Labs: laboratories with lightning around them.
 - [ ] Shipyards: spawn small crafts flying over the planet.
-- [ ] Small shields: green EM field from medium spire-like buildings, seeded random placement.
+- [ ] Small shields: green EM field from medium spire-like buildings.
+      **(resolved: NOT random placement — they attach to existing buildings/city clusters,
+      chosen with the seeded RNG.)**
 - [ ] Large shields: blue EM field from large spires, bubbles covering large swaths of the planet.
 - [ ] Mountains as landmark.
 
@@ -62,12 +66,14 @@ self-contained `./index.html`.
 - [ ] Orbiting objects by URL count: satellites, spacedock, lightfighter, heavyfighter,
       cruiser, battleship, battlecruiser, bomber, destroyer, deathstar, reaper, pathfinder,
       smallcargo, largecargo, colonyship, recycler, spysat, moon.
+- [ ] **(resolved: multiple moons allowed.)** Every orbiting object gets its own orbit shell
+      radius (golden-angle spread + seeded jitter) and a seeded inclination → orbits never overlap.
 - [ ] Animated orbits at varying radii/speeds; ships carry night lights.
 
 ## Phase 7 — Sky, day & night
 - [ ] Gradient sky dome: SphereGeometry 2600, BackSide ShaderMaterial, `fog:false`;
       uniforms topColor, horizonColor, sunDir, sunColor, sunIntensity.
-      Sun glow = `sunColor * (pow(s,240)*1.7 + pow(s,14)*0.3 + pow(s,3)*0.09)` *(see Open Questions)*.
+      Sun glow = `sunColor * (pow(s,240)*1.7 + pow(s,14)*0.3 + pow(s,3)*0.09)` *(typo fixed)*.
 - [ ] Clock: DAY_LEN 180 s, start timeOfDay 0.30; `ang = (timeOfDay − 0.25)*TAU`;
       `sunDir = normalize(cos(ang)*0.78, sin(ang), cos(ang)*0.42)`;
       `day = smoothstep(−0.06, 0.20, sunDir.y)`; `night = 1 − day`;
@@ -99,12 +105,14 @@ self-contained `./index.html`.
       Otherwise state that and tell the user to double-click the file.
 - [ ] Finish with a short note: how to open, default seed, triangle count, controls.
 
-## Open Questions / spec conflicts (resolve before building)
-1. **Filename**: spec line 1 says `planet.html`, Ground Rule 1 says `./index.html`
-   (verification section also says index.html). → Plan assumes `index.html`; confirm.
-2. **Sun glow formula typo**: `pow(s,14)0.3I + pow(s,3)0.09I` — interpreted as
-   `pow(s,14)*0.3 + pow(s,3)*0.09`. Confirm.
-3. **"random areas" for small shields** must mean *seeded* randomness (determinism rule wins).
-4. **count → % mapping** for structures is undefined; needs a concrete formula
-   (e.g. count relative to planet surface area at that size).
-5. `moon = count` in the orbit list — multiple moons allowed? Orbits need radii separation rules.
+## Resolved decisions (2026-12-26)
+1. **Filename**: `./index.html` — as planned. ✔
+2. **Sun glow formula**: corrected to `pow(s,240)*1.7 + pow(s,14)*0.3 + pow(s,3)*0.09`. ✔
+3. **Small shields**: non-random — placed around existing buildings (city/factory clusters),
+   selected with the seeded RNG. ✔
+4. **count → % mapping**: `covered% = count / size × 100` (size 100 + 20 factories = 20%
+   covered); footprints scaled to match. ✔
+5. **Moons/orbits**: multiple moons allowed; per-object orbit shell radii (golden-angle spread
+   + jitter) and seeded inclinations so orbits never overlap. ✔
+
+## Open Questions — none remaining. Spec is locked; ready to build.
