@@ -169,3 +169,44 @@ POST-SPEC UPDATES (owner direction, after the first release)
 - Default start view is the owner's framing: planet-local (−240.87, 129.71,
   88.69) at size 288 — ~2.0·R from the centre, and that distance IS the
   default zoom (it scales with ?size). ?cam= still overrides it.
+- Earth-like air currents (owner pass): the weather is ONE cumulus shell that
+  rides inside the planet group, and its motion is no longer a rigid spin
+  offset — every latitude band scrolls through the cloud UVs at its own zonal
+  wind speed (trade easterlies in the tropics, strong westerlies peaking
+  mid-latitudes, polar easterlies up high), so belts shear against each other
+  and against the ground like real currents. Density is painted at 4096×2048
+  (4× the pixels of the old layer); vertices displace outward along the same
+  scrolled field and the fragment shader bump-shades the density gradient
+  against the sun, so puffs carry flesh and relief. The shadow-casting depth
+  pass samples the identical scrolled field, keeping dappled shadows welded to
+  the moving puffs, and the night city-light haze scrolls with the same belts.
+- Real sea-ship hulls (owner pass): the warship and merchant fleets wear
+  embedded glTF hulls (CC0 models, base64-inlined so the file stays single and
+  works from file://) — destroyer/cruiser/battlecruiser/battleship share one
+  hull, cargo/colony/recycler share the carrier hull. At load time each hull
+  is yaw-aligned to +Z, flipped so the bowed end leads, scaled to fleet units
+  and topped with procedural sci-fi spin: ion engines burning at the stern and
+  port/starboard nav lamps forward, sharing the body's instance buffer so they
+  ride every formation member. Source materials arrive near-mirror metal (black
+  silhouettes under a single sun); metalness is pulled down to lit plating.
+- Milky Way sky (owner pass): the gradient dome now samples an embedded
+  equirectangular panorama of the real southern sky (see attributions) under
+  the analytic sun glow, so the backdrop carries genuine star clouds instead of
+  procedural points; the dome stays a shader on a BackSide sphere and the whole
+  panorama travels inside the one file.
+- Fleets crawl (owner pass): warship and merchant orbits run at a third of the
+  old angular speed so formations read as processions; the solar satellites,
+  spy satellites and moons keep their original pace.
+- Glassy hardware (owner pass): solar plants and solar satellites are now
+  clearcoated physical materials reflecting a PMREM environment baked from the
+  sky panorama — mirror glints instead of dead grey slabs.
+- ?cam= parsing is lenient: any comma list with at least three finite values
+  places the camera (extra trailing numbers are ignored).
+
+ATTRIBUTIONS
+- Sky panorama: "The Entire Sky in One Picture" — ESO, S. Brunier et al.,
+  eso0932a (the Milky Way over La Silla), licensed CC BY 4.0.
+  Source: https://cdn.eso.org/images/large/eso0932a.jpg (embedded, base64).
+- Ship hull models: CC0-licensed glTF warship/carrier models distributed via
+  mint.gg (public-domain dedication); embedded as base64, no further rights
+  reserved.
