@@ -57,14 +57,14 @@ const qn = (k, d) => { const v = parseFloat(Q.get(k)); return Number.isFinite(v)
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const P = {
   seed: (Q.has('seed') && Number.isFinite(parseInt(Q.get('seed'), 10))) ? (parseInt(Q.get('seed'), 10) | 0) : 12082026,
-  size: clamp(qn('size', 160), 90, 252),          // planet size: smallest 90, largest 252
+  size: clamp(qn('size', 224), 90, 252),          // planet size: smallest 90, largest 252
   ltemp: qn('ltemp', -0.55),                       // lowest temp (poles): negative → freeze/snow
   htemp: qn('htemp', 0.8),                         // highest temp (equator): high → desert/lava
   bloom: clamp(qn('bloom', 0.8), 0, 3),
   px: clamp(qn('px', 2), 0.5, 3),                  // pixelRatio cap
-  tod: qn('tod', 0.30),                            // start time of day
-  rot: qn('rot', 0.02),                            // planet spin, rad/s
-  daylen: qn('daylen', 180),                       // DAY_LEN seconds
+  tod: qn('tod', 0.30),                            // initial spin phase (0..1 of a day)
+  rot: qn('rot', 0.02),                            // legacy spin rate (unused: spin = daylen)
+  daylen: qn('daylen', 180),                       // seconds per planet rotation
 };
 const COUNT_KEYS = ['city','solar','reactor','shipyard','lab','defense',
   'satellites','spacedock','lightfighter','heavyfighter','cruiser','battleship','battlecruiser',
@@ -327,27 +327,33 @@ async function buildWorld(P, createNoise2D, onProgress) {
     const d2 = wx * wx + wy * wy + wz * wz;
     if (d2 > maxTopR2) maxTopR2 = d2;
   }
+  // Site frame: up = the true radial direction, so every building stands
+  // straight up into space no matter where on the sphere it lands. The tangents
+  // are orthonormal (fractional); cellAt digitises the frame onto the voxel
+  // grid, and the connectivity sweep bridges the odd diagonal step.
   function makeSite(nx, ny, nz, h) {
+    const ux = nx, uy = ny, uz = nz;
+    // reference axis = the one the radial touches least (never degenerate)
     const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
-    let ux, uy, uz, rx, ry, rz, fx, fy, fz;
-    if (ay >= ax && ay >= az) {           // up = ±y, tangents = x,z
-      ux = 0; uy = ny >= 0 ? 1 : -1; uz = 0;
-      rx = 1; ry = 0; rz = 0; fx = 0; fy = 0; fz = 1;
-    } else if (ax >= az) {               // up = ±x, tangents = y,z
-      ux = nx >= 0 ? 1 : -1; uy = 0; uz = 0;
-      rx = 0; ry = 1; rz = 0; fx = 0; fy = 0; fz = 1;
-    } else {                             // up = ±z, tangents = x,y
-      ux = 0; uy = 0; uz = nz >= 0 ? 1 : -1;
-      rx = 1; ry = 0; rz = 0; fx = 0; fy = 1; fz = 0;
+    let rx, ry, rz;
+    if (ax <= ay && ax <= az) {          // r = normalize(cross(x̂, u))
+      rx = 0 * uz - 0 * uy; ry = 0 * ux - 1 * uz; rz = 1 * uy - 0 * ux;
+    } else if (ay <= az) {              // r = normalize(cross(ŷ, u))
+      rx = 1 * uz - 0 * uy; ry = 0 * ux - 0 * uz; rz = 0 * uy - 1 * ux;
+    } else {                            // r = normalize(cross(ẑ, u))
+      rx = 0 * uy - 1 * uz; ry = 1 * ux - 0 * uz; rz = 0 * uy - 0 * ux;
     }
+    const rl = Math.hypot(rx, ry, rz) || 1;
+    rx /= rl; ry /= rl; rz /= rl;
+    const fx = uy * rz - uz * ry, fy = uz * rx - ux * rz, fz = ux * ry - uy * rx;  // f = u × r
     const A = [nx * (R + h), ny * (R + h), nz * (R + h)];
     const O = cellFromWorld(A[0], A[1], A[2]);
     return { id: siteCounter++, dx: nx, dy: ny, dz: nz, h, A, O, ux, uy, uz, rx, ry, rz, fx, fy, fz };
   }
   function cellAt(s, i, j, k) {
-    return [s.O[0] + s.rx * i + s.fx * j + s.ux * k,
-            s.O[1] + s.ry * i + s.fy * j + s.uy * k,
-            s.O[2] + s.rz * i + s.fz * j + s.uz * k];
+    return [Math.round(s.O[0] + s.rx * i + s.fx * j + s.ux * k),
+            Math.round(s.O[1] + s.ry * i + s.fy * j + s.uy * k),
+            Math.round(s.O[2] + s.rz * i + s.fz * j + s.uz * k)];
   }
   // materials that only ever come from structures — groundTop must ignore them,
   // otherwise a structure's own writes become "ground" for its next loop and
@@ -360,7 +366,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
     const oy = s.O[1] + s.ry * i + s.fy * j;
     const oz = s.O[2] + s.rz * i + s.fz * j;
     for (let k = 6; k >= -16; k--) {
-      const x = ox + s.ux * k, y = oy + s.uy * k, z = oz + s.uz * k;
+      const x = Math.round(ox + s.ux * k), y = Math.round(oy + s.uy * k), z = Math.round(oz + s.uz * k);
       if (!inB(x, y, z)) continue;
       const m = vox[vIdx(x, y, z)];
       if (m && !STRUCT_MATS.has(m)) return k;
@@ -387,6 +393,8 @@ async function buildWorld(P, createNoise2D, onProgress) {
   }
   // coverage rule: covered% = count/size*100 → footprint budget per structure = S/size
   const budgetPer = Math.max(24, surfaceCount / P.size);
+  // structure heights grow with the planet so towers keep reaching into space
+  const HSZ = clamp(P.size / 160, 1, 1.6);
 
   const shipyardSites = [];
   const clusters = [];        // city/factory clusters (small shields attach here)
@@ -438,7 +446,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
         const bw = 2 + Math.floor(hash01(i, j, seed ^ 5) * 2.5);
         const bd = 2 + Math.floor(hash01(i, j, seed ^ 9) * 2.5);
         const centerBoost = 1 - Math.min(1, Math.hypot(i, j) / (w * 0.55));
-        const bh = 3 + Math.floor((2 + hash01(i, j, seed ^ 11) * 9) * (0.35 + centerBoost));
+        const bh = 3 + Math.floor((2 + hash01(i, j, seed ^ 11) * 9) * (0.35 + centerBoost) * HSZ);
         const wallMat = [MAT.WALL, MAT.WALL2, MAT.WALL3][Math.floor(hash01(i, j, seed ^ 13) * 3) % 3];
         towerAt(s, i, j, Math.min(bw, w - 1 - i), Math.min(bd, w - 1 - j), bh, wallMat, gtArr, w, half);
         used += bw * bd;
@@ -575,7 +583,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
     for (let b = 0; b < nb; b++) {
       const oi = Math.floor(rng() * 9) - 4, oj = Math.floor(rng() * 9) - 4;
       const bw = 3 + Math.floor(rng() * 4), bd = 3 + Math.floor(rng() * 4);
-      const bh = 3 + Math.floor(rng() * 4);
+      const bh = 3 + Math.floor(rng() * 4 * HSZ);
       const wallMat = rng() < 0.5 ? MAT.DARKMETAL : MAT.WALL3;
       for (let ci = oi; ci < oi + bw; ci++) for (let cj = oj; cj < oj + bd; cj++) {
         const g = groundTop(s, ci, cj);
@@ -593,7 +601,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
     for (const [ci, cj] of chimneys) {
       const g = groundTop(s, ci, cj);
       if (g === -99) continue;
-      const ch = 7 + Math.floor(rng() * 5);
+      const ch = Math.round((7 + Math.floor(rng() * 5)) * HSZ);
       for (let k = 0; k < ch; k++) { const [x, y, z] = cellAt(s, ci, cj, g + k); setCell(x, y, z, MAT.CHIMNEY); }
       const [tx2, ty2, tz2] = cellAt(s, ci, cj, g + ch);
       smokeStacks.push({ x: tx2, y: ty2, z: tz2, nx: s.dx, ny: s.dy, nz: s.dz });
@@ -609,7 +617,9 @@ async function buildWorld(P, createNoise2D, onProgress) {
     }
     // tiered ziggurat: tier 1 grows from each column's own ground up to level 6,
     // higher tiers stack on it — nothing floats, even on slopes.
-    const tiers = [[7, 6], [5, 12], [3, 17], [1, 21]];    // footprint size, top level
+    const tiers = [[7, 6], [5, 12], [3, 17], [1, 21]].map(t => [t[0], Math.round(t[1] * HSZ)]);
+    for (let ti = 1; ti < tiers.length; ti++)                 // keep tiers strictly rising
+      tiers[ti][1] = Math.max(tiers[ti][1], tiers[ti - 1][1] + 2);
     for (let ti = 0; ti < tiers.length; ti++) {
       const size = tiers[ti][0], k1 = tiers[ti][1];
       const k0 = ti === 0 ? 0 : tiers[ti - 1][1] + 1;
@@ -630,7 +640,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
         }
       }
     }
-    const [bx, by, bz] = cellAt(s, 0, 0, 21); setCell(bx, by, bz, MAT.WINDOW);   // beacon
+    const [bx, by, bz] = cellAt(s, 0, 0, tiers[3][1]); setCell(bx, by, bz, MAT.WINDOW);   // beacon
     for (const [hi, hj] of [[5, 5], [-5, 5], [5, -5], [-5, -5]]) {               // corner halls
       for (let i = hi - 2; i <= hi + 2; i++) for (let j = hj - 2; j <= hj + 2; j++) {
         const g = groundTop(s, i, j);
@@ -655,7 +665,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
     }
   }
   function genMountain(s) {
-    const rr0 = 5 + rng() * 6, hh = 9 + rng() * 11;
+    const rr0 = 5 + rng() * 6, hh = (9 + rng() * 11) * HSZ;
     const t = temp01At(Math.round(s.dx * R), Math.round(s.dy * R), Math.round(s.dz * R));
     for (let i = -Math.ceil(rr0); i <= Math.ceil(rr0); i++) {
       for (let j = -Math.ceil(rr0); j <= Math.ceil(rr0); j++) {
@@ -674,7 +684,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
   }
   function genShieldSpire(s, big) {
     const rr = big ? 1.6 : 0.8;                       // 3×3-ish or plus-shaped footprint
-    const hgt = big ? 16 + Math.floor(rng() * 7) : 10 + Math.floor(rng() * 5);
+    const hgt = Math.round((big ? 16 + Math.floor(rng() * 7) : 10 + Math.floor(rng() * 5)) * HSZ);
     for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) {
       if (Math.hypot(i, j) > rr + 0.45) continue;
       const g = groundTop(s, i, j);
@@ -702,15 +712,38 @@ async function buildWorld(P, createNoise2D, onProgress) {
     place(P.counts.defense, genDefense, 0.10);
   }
 
-  // 4) fleet + 5) satellites: orbit shells (golden-angle spread + jitter so
-  // orbits never overlap), seeded inclinations, phases, Kepler-ish speeds.
+  // 4) fleet + 5) satellites: ships fly in fleets — each fleet is one orbit
+  // shell whose members ride fixed formation offsets (wedge / line astern /
+  // climb), so they cross the sky together. Shells use golden-angle spread +
+  // jitter so no two orbits ever overlap; inclinations and phases are seeded.
   const allOrbit = [];
-  function pushOrbit(type) { allOrbit.push({ type, i: allOrbit.length, scale: 1 }); }
+  function pushOrbit(type, members) {
+    allOrbit.push({ type, i: allOrbit.length, scale: 1, members: members || [[0, 0, 0]] });
+  }
   const SHIP_ORDER = ['spacedock', 'lightfighter', 'heavyfighter', 'cruiser', 'battleship',
     'battlecruiser', 'bomber', 'destroyer', 'deathstar', 'reaper', 'pathfinder',
     'smallcargo', 'largecargo', 'colonyship', 'recycler'];
+  // formation offsets in the orbit frame: [along-track, plane-normal, radial]
+  function formation(m, fleetIdx) {
+    const sp = 4.2;
+    const pat = fleetIdx % 3;
+    const mem = [[0, 0, 0]];
+    for (let i = 1; i < m; i++) {
+      if (pat === 0) mem.push([-i * sp * 0.8, (i % 2 ? 1 : -1) * Math.ceil(i / 2) * sp * 0.45, 0]);
+      else if (pat === 1) mem.push([-i * sp, 0, 0]);
+      else mem.push([-i * sp * 0.55, 0, (i % 2 ? 1 : -1) * Math.ceil(i / 2) * sp * 0.4]);
+    }
+    return mem;
+  }
   function stepFleetSatellites() {
-    for (const key of SHIP_ORDER) for (let i = 0; i < P.counts[key]; i++) pushOrbit(key);
+    for (const key of SHIP_ORDER) {
+      let n = P.counts[key];
+      while (n > 0) {                                   // fleets of up to six
+        const take = Math.min(n, 6);
+        n -= take;
+        pushOrbit(key, take === 1 ? null : formation(take, allOrbit.length));
+      }
+    }
     for (let i = 0; i < P.counts.satellites; i++) pushOrbit('satellite');
     for (let i = 0; i < P.counts.spysat; i++) pushOrbit('spysat');
     for (let i = 0; i < P.counts.moon; i++) pushOrbit('moon');
@@ -899,35 +932,76 @@ async function buildWorld(P, createNoise2D, onProgress) {
   if (onProgress) await onProgress(0.85, 'assigning orbits');
   stepLandmarks();
   if (onProgress) await onProgress(0.90, 'raising landmarks');
-  if (onProgress) await onProgress(0.905, 'sweeping debris');
-  // Connectivity sweep: delete every solid voxel that is not 6-connected to
-  // the main body (seeded from the y <= 1 half).  Sharp ridges can leave thin
-  // quantization shards hovering over height-field notches; this guarantees
-  // the planet has zero floating voxels at any size or seed.
+  if (onProgress) await onProgress(0.905, 'welding structures');
+  // Connectivity pass: the radial site frames digitise onto the grid, so the
+  // odd structure voxel lands 26-connected but not 6-connected to the body.
+  // Bridge every such gap with a single voxel (flood seeded from the y <= 1
+  // half) until every solid voxel is 6-connected — zero floating voxels at any
+  // size, seed or structure mix, without ever deleting a building.
   {
-    let nSolid = 0;
-    for (let i = 0; i < vox.length; i++) if (vox[i]) nSolid++;
     const seen = new Uint8Array(vox.length);
-    const stk = new Int32Array(nSolid * 3 + 16);
-    let sp = 0;
+    const stack = [];
+    const push = (x, y, z) => { stack.push(x, y, z); };
     for (let y = -C; y <= 1; y++)
       for (let x = -C; x < C; x++)
         for (let z = -C; z < C; z++) {
           const id = vIdx(x, y, z);
-          if (vox[id] && !seen[id]) { seen[id] = 1; stk[sp * 3] = x; stk[sp * 3 + 1] = y; stk[sp * 3 + 2] = z; sp++; }
+          if (vox[id] && !seen[id]) { seen[id] = 1; push(x, y, z); }
         }
     const N6 = [1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1];
-    while (sp > 0) {
-      sp--;
-      const x = stk[sp * 3], y = stk[sp * 3 + 1], z = stk[sp * 3 + 2];
-      for (let d = 0; d < 18; d += 3) {
-        const nx = x + N6[d], ny = y + N6[d + 1], nz = z + N6[d + 2];
-        if (nx < -C || nx >= C || ny < -C || ny >= C || nz < -C || nz >= C) continue;
-        const id = vIdx(nx, ny, nz);
-        if (vox[id] && !seen[id]) { seen[id] = 1; stk[sp * 3] = nx; stk[sp * 3 + 1] = ny; stk[sp * 3 + 2] = nz; sp++; }
+    const flood = () => {
+      while (stack.length) {
+        const z = stack.pop(), y = stack.pop(), x = stack.pop();
+        for (let d = 0; d < 18; d += 3) {
+          const nx = x + N6[d], ny = y + N6[d + 1], nz = z + N6[d + 2];
+          if (nx < -C || nx >= C || ny < -C || ny >= C || nz < -C || nz >= C) continue;
+          const id = vIdx(nx, ny, nz);
+          if (vox[id] && !seen[id]) { seen[id] = 1; push(nx, ny, nz); }
+        }
       }
+    };
+    flood();
+    // decode id → coords
+    const Dd = D, Cc = C;
+    const dec = (id) => {
+      const z = (id % Dd) - Cc;
+      const t = (id - (id % Dd)) / Dd;          // (x+C)*D + (y+C)
+      const y = (t % Dd) - Cc;
+      const x = Math.floor(t / Dd) - Cc;
+      return [x, y, z];
+    };
+    for (let pass = 0; pass < 64; pass++) {
+      let bridged = 0;
+      for (let id = 0; id < vox.length; id++) {
+        if (!vox[id] || seen[id]) continue;
+        const [x, y, z] = dec(id);
+        // look for a reached solid voxel in the 26-neighbourhood
+        let done = false;
+        for (let a = -1; a <= 1 && !done; a++) for (let b = -1; b <= 1 && !done; b++) for (let c = -1; c <= 1 && !done; c++) {
+          if (!a && !b && !c) continue;
+          const nx = x + a, ny = y + b, nz = z + c;
+          if (nx < -C || nx >= C || ny < -C || ny >= C || nz < -C || nz >= C) continue;
+          const nid = vIdx(nx, ny, nz);
+          if (!vox[nid] || !seen[nid]) continue;
+          // bridge the gap: fill air cells on a face-path from here to it
+          const m = vox[id];
+          let cx = x, cy = y, cz = z;
+          // walk face-adjacent toward the reached voxel, one axis at a time
+          const axes = [];
+          if (a) axes.push([a, 0, 0]); if (b) axes.push([0, b, 0]); if (c) axes.push([0, 0, c]);
+          for (const [ex, ey, ez] of axes) {
+            const mx = cx + ex, my = cy + ey, mz = cz + ez;
+            if (mx < -C || mx >= C || my < -C || my >= C || mz < -C || mz >= C) continue;
+            const mid = vIdx(mx, my, mz);
+            if (!vox[mid]) { setCell(mx, my, mz, m); seen[mid] = 1; push(mx, my, mz); }
+            cx = mx; cy = my; cz = mz;
+          }
+          bridged++; done = true;
+        }
+      }
+      if (!bridged) break;
+      flood();
     }
-    for (let i = 0; i < vox.length; i++) if (vox[i] && !seen[i]) { vox[i] = 0; solidCount--; }
   }
   const mesh = await meshWorld();
   const maxTopR = Math.sqrt(maxTopR2);
@@ -1328,7 +1402,21 @@ const matOpaque = new THREE.MeshLambertMaterial({ vertexColors: true });
 const matWater = new THREE.MeshLambertMaterial({
   vertexColors: true, transparent: true, opacity: 0.78, depthWrite: false
 });
-const matGlowA = new THREE.MeshBasicMaterial({ vertexColors: true });   // windows: dimmed by day
+const matGlowA = new THREE.MeshBasicMaterial({ vertexColors: true });   // windows: night-side glow
+// Windows are emissive only on the hemisphere facing away from the fixed sun:
+// the gate lives in-shader (world normal vs sun direction), so as the planet
+// spins, city lights switch on and off along the moving terminator.
+const uSunDir = { value: new THREE.Vector3(0.78, 0.26, -0.57) };
+matGlowA.onBeforeCompile = (sh) => {
+  sh.uniforms.uSunDir = uSunDir;
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vWN;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vWN = normalize(mat3(modelMatrix) * normal);');
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vWN;\nuniform vec3 uSunDir;')
+    .replace('#include <color_fragment>',
+      '#include <color_fragment>\n  diffuseColor.rgb *= mix(0.14, 1.0, smoothstep(0.14, -0.12, dot(normalize(vWN), uSunDir)));');
+};
 const matGlowB = new THREE.MeshBasicMaterial({ vertexColors: true });   // lava/reactor: always hot
 const matShip = new THREE.MeshLambertMaterial({ vertexColors: true });
 const matGlowShip = new THREE.MeshBasicMaterial({ vertexColors: true });
@@ -1361,6 +1449,15 @@ function buildPlanetMeshes(world) {
 
 // --- fleet ---------------------------------------------------------------------
 const fleetGroups = [];
+// flat instance layout: each fleet orbit carries its formation members
+function makeLayout(orbits) {
+  const layout = []; let n = 0;
+  for (const o of orbits) {
+    const mem = o.members || [[0, 0, 0]];
+    layout.push({ o, mem, st: n }); n += mem.length;
+  }
+  return { layout, n };
+}
 function buildShipGeo(type) {
   const T = newT();
   const specs = MODELS[type] || FALLBACK;
@@ -1374,45 +1471,47 @@ function buildFleet(world) {
   for (const ty of types) {
     if (ty === 'moon') continue;
     const orbits = world.fleet.filter((o) => o.type === ty);
+    const { layout, n } = makeLayout(orbits);
     let bodyGeo, glowGeo;
     if (ty === 'deathstar') { bodyGeo = deathStarBody(); glowGeo = deathStarCore(); }
     else { const g = buildShipGeo(ty); bodyGeo = g.body; glowGeo = g.glow; }
     let maxR = 0;
     for (const o of orbits) if (o.r > maxR) maxR = o.r;
     const bs = new THREE.Sphere(new THREE.Vector3(0, 0, 0), maxR + 26);
-    const body = new THREE.InstancedMesh(bodyGeo, matShip, orbits.length);
+    const body = new THREE.InstancedMesh(bodyGeo, matShip, n);
     body.castShadow = true;
     body.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     body.boundingSphere = bs;
     scene.add(body);
     let gim = null;
     if (glowGeo) {
-      gim = new THREE.InstancedMesh(glowGeo, matGlowShip, orbits.length);
+      gim = new THREE.InstancedMesh(glowGeo, matGlowShip, n);
       gim.instanceMatrix = body.instanceMatrix;      // share one buffer
       gim.boundingSphere = bs;
       scene.add(gim);
     }
-    fleetGroups.push({ body, gim, orbits });
+    fleetGroups.push({ body, gim, layout });
   }
   // shipyard flyers
   if (world.flyers.length) {
     const g = buildShipGeo('flyer');
+    const { layout, n } = makeLayout(world.flyers);
     let maxR = 0;
     for (const o of world.flyers) if (o.r > maxR) maxR = o.r;
     const bs = new THREE.Sphere(new THREE.Vector3(0, 0, 0), maxR + 26);
-    const body = new THREE.InstancedMesh(g.body, matShip, world.flyers.length);
+    const body = new THREE.InstancedMesh(g.body, matShip, n);
     body.castShadow = true;
     body.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     body.boundingSphere = bs;
     scene.add(body);
     let gim = null;
     if (g.glow) {
-      gim = new THREE.InstancedMesh(g.glow, matGlowShip, world.flyers.length);
+      gim = new THREE.InstancedMesh(g.glow, matGlowShip, n);
       gim.instanceMatrix = body.instanceMatrix;
       gim.boundingSphere = bs;
       scene.add(gim);
     }
-    fleetGroups.push({ body, gim, orbits: world.flyers });
+    fleetGroups.push({ body, gim, layout });
   }
   // moons: one voxel-sphere mesh each
   let mi = 0;
@@ -1511,7 +1610,9 @@ function buildShields(world) {
 }
 
 // --- orbit pose: position + nose-forward orientation into the shared dummy ----
-function orbitPose(o, t) {
+// `off` = formation offset [along-track, orbit-plane normal, radial]; members of
+// one fleet share orbit, phase and heading, so the formation flies rigidly.
+function orbitPose(o, t, off) {
   const th = o.phase + o.dirn * o.w * t;
   const ct = Math.cos(th), st = Math.sin(th);
   const px = o.r * (ct * o.Px + st * o.Qx);
@@ -1529,7 +1630,11 @@ function orbitPose(o, t) {
   const rx = uy * fz - uz * fy, ry = uz * fx - ux * fz, rz = ux * fy - uy * fx;
   _m1.makeBasis(_v1.set(rx, ry, rz), _v2.set(ux, uy, uz), _v3.set(fx, fy, fz));
   dummy.quaternion.setFromRotationMatrix(_m1);
-  dummy.position.set(px, py, pz);
+  const oa = off ? off[0] : 0, ob = off ? off[1] : 0, oc = off ? off[2] : 0;
+  dummy.position.set(
+    px + fx * oa + rx * ob + ux * oc,
+    py + fy * oa + ry * ob + uy * oc,
+    pz + fz * oa + rz * ob + uz * oc);
   dummy.scale.setScalar(o.scale || 1);
   dummy.updateMatrix();
 }
@@ -1538,7 +1643,26 @@ function orbitPose(o, t) {
 // the spec demands a zero-console-error page, so we roll our own tiny clock.)
 let _tPrev = (typeof performance !== 'undefined' ? performance.now() : Date.now());
 let _tElapsed = 0;
-let tod = ((P.tod % 1) + 1) % 1;
+// The sun is a fixed star — it never moves. Day and night come only from the
+// planet spinning beneath it (one turn per `daylen` seconds).
+const spin0 = (((P.tod % 1) + 1) % 1) * TAU;
+const SUN = (() => {
+  const v = new THREE.Vector3(2.15, 0.68, 1.26).normalize();     // start camera dir
+  v.applyAxisAngle(_v1.set(0, 1, 0), -spin0);                    // into planet space
+  v.applyAxisAngle(_v1.set(0, 1, 0), 0.55);                      // off to one side…
+  v.y += 0.34;                                                   // …and above the rim
+  return v.normalize();
+})();
+uSunDir.value.copy(SUN);
+skyMat.uniforms.sunDir.value.copy(SUN);
+skyMat.uniforms.topColor.value.setHex(0x020309);                 // deep space…
+skyMat.uniforms.horizonColor.value.setHex(0x070b16);             // …not atmosphere
+skyMat.uniforms.sunColor.value.setHex(0xffd9a0);
+starMat.opacity = 0.95;                                          // stars are always up here
+sun.color.setHex(0xfff3e0);
+moonLight.intensity = 0.16;
+hemi.intensity = 0.45;
+matGlowShip.color.setScalar(1);
 
 function frame() {
   const _tNow = (typeof performance !== 'undefined' ? performance.now() : Date.now());
@@ -1546,52 +1670,28 @@ function frame() {
   _tPrev = _tNow;
   _tElapsed += dt;
   const t = _tElapsed;
-  tod = (tod + dt / Math.max(1, P.daylen)) % 1;
 
-  // sun direction + day/night factors (spec clock)
-  const ang = (tod - 0.25) * TAU;
-  const ax = Math.cos(ang) * 0.78, ay = Math.sin(ang), az = Math.cos(ang) * 0.42;
-  const al = Math.hypot(ax, ay, az) || 1;
-  const sdx = ax / al, sdy = ay / al, sdz = az / al;
-  const day = smoothstep(-0.06, 0.20, sdy);
-  const night = 1 - day;
-  const dusk = Math.pow(clamp01(1 - Math.abs(sdy) / 0.30), 1.4);
+  // space backdrop: camera on the night side lifts bloom + rim a touch
+  _v1.copy(camera.position).normalize();
+  const camNight = smoothstep(0.12, -0.30, _v1.dot(SUN));
 
-  // sky dome colours (spec formulas)
-  _c1.setHex(0x04070f).lerp(_c2.setHex(0x2a63c8), day).lerp(_c3.setHex(0x2a4a86), dusk * 0.35);
-  skyMat.uniforms.topColor.value.copy(_c1);
-  _c1.setHex(0x0b1530).lerp(_c2.setHex(0xa9cdea), day).lerp(_c3.setHex(0xffab6a), dusk * 0.85);
-  skyMat.uniforms.horizonColor.value.copy(_c1);
-  _c1.setHex(0xffa04d).lerp(_c2.setHex(0xfff3e0), clamp01(sdy / 0.5));
-  skyMat.uniforms.sunColor.value.copy(_c1);
-  skyMat.uniforms.sunDir.value.set(sdx, sdy, sdz);
-  sky.position.copy(camera.position);
-  starMat.opacity = night * 0.9;
-
-  // lights — sun follows the camera target snapped to 8-voxel steps
-  sun.intensity = day * 2.6;
-  sun.color.copy(_c1);
-  moonLight.intensity = night * 0.5;
-  moonLight.position.set(-sdx * 500, -sdy * 500, -sdz * 500);
-  hemi.intensity = 0.2 + day * 0.75;
+  // lights: fixed sun direction; only the shadow rig follows the view target
+  sun.intensity = 2.6;
   _snap.set(
     Math.round(controls.target.x / 8) * 8,
     Math.round(controls.target.y / 8) * 8,
     Math.round(controls.target.z / 8) * 8);
-  sun.position.set(_snap.x + sdx * 600, _snap.y + sdy * 600, _snap.z + sdz * 600);
+  sun.position.set(_snap.x + SUN.x * 600, _snap.y + SUN.y * 600, _snap.z + SUN.z * 600);
   sun.target.position.copy(_snap);
+  sky.position.copy(camera.position);
 
-  // night lights: windows and ship glows dim during the day, lava stays hot
-  const glowK = 0.22 + 0.78 * night;
-  matGlowA.color.setScalar(glowK);
-  matGlowShip.color.setScalar(glowK);
-  bloomPass.strength = P.bloom * (1 + night * 0.6);
-  if (atmo) atmoMat.uniforms.i.value = 0.12 + day * 0.45;
+  bloomPass.strength = P.bloom * (1 + camNight * 0.45);
+  if (atmo) atmoMat.uniforms.i.value = 0.30 + camNight * 0.10;
 
-  // planet spin
-  planetGroup.rotation.y += P.rot * dt;
+  // the planet is the only thing that spins
+  planetGroup.rotation.y = spin0 + t * TAU / Math.max(1, P.daylen);
 
-  // fleet + flyers + moons
+  // fleet + flyers + moons: each fleet flies rigidly as one formation
   for (const grp of fleetGroups) {
     if (grp.moon) {
       orbitPose(grp.orbits[0], t);
@@ -1599,9 +1699,11 @@ function frame() {
       grp.moon.quaternion.copy(dummy.quaternion);
       continue;
     }
-    for (let s = 0; s < grp.orbits.length; s++) {
-      orbitPose(grp.orbits[s], t);
-      grp.body.setMatrixAt(s, dummy.matrix);
+    for (const L of grp.layout) {
+      for (let mi = 0; mi < L.mem.length; mi++) {
+        orbitPose(L.o, t, L.mem[mi]);
+        grp.body.setMatrixAt(L.st + mi, dummy.matrix);
+      }
     }
     grp.body.instanceMatrix.needsUpdate = true;
   }
@@ -1633,12 +1735,12 @@ function frame() {
     const vis = flick > 0.45;
     const nv = Math.floor(flick * 997) % 3;
     for (let v = 0; v < 3; v++) bg.lines[v].visible = vis && v === nv;
-    if (vis) bg.lines[nv].material.opacity = (0.3 + 0.7 * flick) * (0.35 + 0.65 * night);
+    if (vis) bg.lines[nv].material.opacity = (0.3 + 0.7 * flick) * (0.35 + 0.65 * camNight);
   }
 
   // shield bubbles
   for (const sm of shieldMeshes) {
-    sm.mat.opacity = sm.base * (0.8 + 0.35 * Math.sin(t * 1.4 + sm.phase)) * (0.75 + 0.45 * night);
+    sm.mat.opacity = sm.base * (0.8 + 0.35 * Math.sin(t * 1.4 + sm.phase)) * (0.75 + 0.45 * camNight);
     sm.m.scale.setScalar(1 + 0.012 * Math.sin(t * 1.1 + sm.phase));
   }
 
@@ -1660,8 +1762,8 @@ function frame() {
 
     phaseEl.textContent = 'building scene…';
     await raf();
-    camera.position.set(world.R * 2.9, world.R * 0.9, world.R * 1.7);
-    controls.minDistance = world.R * 1.15;
+    camera.position.set(world.R * 2.15, world.R * 0.68, world.R * 1.26);   // close framing:
+    controls.minDistance = world.R * 1.15;                                 // planet fills the view
     controls.maxDistance = world.R * 7;
     controls.target.set(0, 0, 0);
     controls.update();

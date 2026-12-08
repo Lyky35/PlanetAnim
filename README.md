@@ -96,3 +96,18 @@ Determinism: run the generator twice with the same seed and compare a hash of th
 Browser check, only if your environment already provides a browser tool: open index.html, wait until the loading overlay disappears, confirm zero console errors and take a screenshot of the overview and the night festival preset. If no browser is available, say so and tell the user to open the file by double-clicking it.
 Finish with a short note: how to open the file, the default seed, the triangle count, and the controls.
 
+
+
+POST-SPEC UPDATES (owner direction, after the first release)
+- Structures stand on the true radial: each site frame's up axis is the surface
+  normal (fractional tangents, digitised in cellAt), so buildings grow straight
+  up into space everywhere on the sphere. A constructive connectivity sweep
+  bridges the odd digitisation gap instead of deleting voxels (0 floaters kept).
+- The planet is bigger by default: size 224 (was 160), closer camera framing,
+  and structure heights scale with planet size so towers keep their presence.
+- Ships fly in fleets: each ship class rides one orbit shell whose members carry
+  fixed formation offsets (wedge / line astern / climb), so formations fly rigid.
+- It is space now: the sun is a fixed star that never moves; day and night come
+  from the planet spinning beneath it (one turn per ?daylen). The sky is a black
+  starfield with the analytic sun glow; city windows glow only on the hemisphere
+  facing away from the sun (in-shader terminator gate).
