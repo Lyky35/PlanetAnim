@@ -125,3 +125,22 @@ POST-SPEC UPDATES (owner direction, after the first release)
   building heights were rebalanced against the radius (relief ≈ 0.10·R,
   height scale 0.5–0.9), the default size grew to 288 (clamp 90–384) and the
   camera moved in so the disc fills the frame.
+- Continental terrain (owner pass): the continent field is a domain-warped
+  LOW-frequency fbm (2 octaves, f=1.2) so the globe carries a few big cohesive
+  landmasses instead of an archipelago; mid/high octaves stay out of it. The
+  sea level is adaptive — the field is sampled on a fixed Fibonacci sphere and
+  the 60th percentile is used, so every seed lands ~40% land. Relief is flat
+  shelves (0.042·R) with mountain RANGES: ridged noise (f=4.6, 3 oct) confined
+  to continent interiors AND low-frequency belts, so relief reads as folded
+  chains with rock and snow bands instead of scattered cones.
+- Rivers walk the smooth continent field (detail noise must not drive routing:
+  it makes every shelf look sloped and traps downhill walks in place), sources
+  are picked inland, momentum keeps the heading straight on flats and the
+  meander is a seeded lateral sine applied at push time — no feedback loop, no
+  spiralling. Each vertex is sunk once into the mesh and painted as a channel.
+- Structures stand truly radial: the site basis is right-handed (makeBasis with
+  −(u×r) as z); feeding the reflection to Quaternion.setFromRotationMatrix used
+  to lay buildings sideways.
+- Saved camera views: ?cam=x,y,z places the camera in planet-local coordinates
+  (re-applied with the initial spin), and the "Copy view" button copies the
+  full URL (seed / size / daylen / tod / cam) so any view can be revisited.

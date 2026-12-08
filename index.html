@@ -37,6 +37,7 @@
   seed <span class="seed" id="pSeed"></span><br>
   <span id="pInfo"></span><br>
   <button id="btnNew" title="Reload the page with a random seed">New Planet</button>
+  <button id="btnCam" title="Copy a URL that restores this camera view (?cam= planet-local coords)">Copy view</button>
 </div>
 <div id="hint">drag: orbit &nbsp;·&nbsp; wheel: zoom &nbsp;·&nbsp; right-drag: pan</div>
 <div id="stats"></div>
@@ -65,6 +66,10 @@ const P = {
   tod: qn('tod', 0.30),                            // initial spin phase (0..1 of a day)
   rot: qn('rot', 0.02),                            // legacy spin rate (unused: spin = daylen)
   daylen: qn('daylen', 180),                       // seconds per planet rotation
+  cam: (() => {                                    // saved view: planet-local x,y,z
+    const v = (Q.get('cam') || '').split(',').map(parseFloat);
+    return v.length === 3 && v.every(Number.isFinite) ? v : null;
+  })(),
 };
 const COUNT_KEYS = ['city','solar','reactor','shipyard','lab','defense',
   'satellites','spacedock','lightfighter','heavyfighter','cruiser','battleship','battlecruiser',
@@ -135,16 +140,49 @@ async function buildWorld(P, createNoise2D, onProgress) {
   const rng = mulberry32(seed);                            // single placement stream
 
   // --- height + temperature fields: unit direction → value --------------------
-  function heightRaw(nx, ny, nz) {
-    const cont = fbm(nx, ny, nz, 2.3, nA, 4);
-    let hh = cont * R * 0.10;
-    const mMask = smoothstep(0.05, 0.30, cont);
+  // Continent field: domain-warped LOW-frequency fbm (2 octaves only). The
+  // warp bends coastlines organically while the low frequency keeps the mass
+  // count small — a few big landmasses, not an archipelago. Mid/high octaves
+  // are what shred a continent into islands, so they stay out of this field.
+  function contField(nx, ny, nz) {
+    const wx = nx + 0.32 * sphereNoise(nx, ny, nz, 1.1, nD);
+    const wy = ny + 0.32 * sphereNoise(nx, ny, nz, 1.3, nD);
+    const wz = nz + 0.32 * sphereNoise(nx, ny, nz, 1.7, nD);
+    return fbm(wx, wy, wz, 1.2, nA, 2);
+  }
+  // Adaptive sea level: sample the continent field on a FIXED Fibonacci sphere
+  // and take the 60th percentile, so every seed gets ~40% land in a few big
+  // continents no matter how the low-frequency noise happens to sit for that
+  // seed. Deterministic: fixed directions, no RNG draws consumed.
+  const seaK = (() => {
+    const N = 1500, vals = new Float32Array(N);
+    const ga = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < N; i++) {
+      const u = 1 - 2 * (i + 0.5) / N;
+      const sr = Math.sqrt(1 - u * u), th = ga * i;
+      vals[i] = contField(sr * Math.cos(th), u, sr * Math.sin(th));
+    }
+    vals.sort();
+    return vals[Math.floor(N * 0.60)];
+  })();
+  function heightSmooth(nx, ny, nz) {
+    const c = contField(nx, ny, nz) - seaK;        // 0 at sea level
+    let hh = c * R * 0.042;                        // flat continental shelves
+    // mountain RANGES: ridged chains confined to continent interiors AND to
+    // low-frequency belts, so relief reads as folded ranges, not scattered cones
+    const mMask = smoothstep(0.06, 0.20, c);
+    const rm = smoothstep(-0.05, 0.30, fbm(nx, ny, nz, 1.9, nB, 2));
     // ice sheets are flat: mountain relief fades out inside the frozen cap
     const mt = smoothstep(-0.45, -0.05, tempRaw(nx, ny, nz));
-    if (mMask > 0) hh += ridged(nx, ny, nz, 3.2, nB, 2) * R * 0.055 * mMask * mt;
-    hh += fbm(nx, ny, nz, 9.1, nD, 2) * R * 0.008;
-    if (hh < 0) hh *= 1.25;                       // deepen oceans
-    return clamp(hh, -R * 0.05, R * 0.09);
+    if (mMask > 0 && rm > 0) hh += ridged(nx, ny, nz, 4.6, nB, 3) * R * 0.085 * mMask * rm * mt;
+    return hh;
+  }
+  function heightRaw(nx, ny, nz) {
+    // smooth field + micro detail; detail must NOT drive river routing (it
+    // makes every shelf look sloped and traps downhill walks in place)
+    let hh = heightSmooth(nx, ny, nz) + fbm(nx, ny, nz, 7.3, nD, 2) * R * 0.0025;
+    if (hh < 0) hh *= 1.5;                          // gentle deeps, flat shelves
+    return clamp(hh, -R * 0.09, R * 0.09);
   }
   // Cached on a 48³ direction grid — placement queries only; the mesh samples
   // heightRaw directly so the surface stays perfectly smooth.
@@ -192,7 +230,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
         let cr, cg, cb;
         if (h < 0) {                                        // seabed: sand shelf → dark deeps
           const deep = smoothstep(0, R * 0.055, -h);
-          cr = lerp(206, 34, deep); cg = lerp(188, 56, deep); cb = lerp(132, 82, deep);
+          cr = lerp(206, 42, deep); cg = lerp(188, 78, deep); cb = lerp(132, 112, deep);
         } else {
           if (t < -0.45) { cr = 224; cg = 234; cb = 242; }                        // polar ice
           else if (t < 0.12) { cr = 148; cg = 156; cb = 128; }                    // tundra
@@ -200,12 +238,12 @@ async function buildWorld(P, createNoise2D, onProgress) {
           else if (t < 0.52) { cr = lerp(96, 156, mottle); cg = lerp(128, 148, mottle); cb = lerp(66, 88, mottle); }
           else if (t < 0.70) { cr = lerp(178, 214, mottle); cg = lerp(170, 192, mottle); cb = lerp(110, 132, mottle); }
           else { cr = 216; cg = 162; cb = 92; }                                   // desert
-          const rockMix = smoothstep(R * 0.045, R * 0.075, h);                    // elevation → rock
+          const rockMix = smoothstep(R * 0.035, R * 0.06, h);                    // elevation → rock
           if (rockMix > 0) { cr = lerp(cr, 112, rockMix); cg = lerp(cg, 114, rockMix); cb = lerp(cb, 122, rockMix); }
-          const snowMix = smoothstep(R * 0.075, R * 0.105, h);                    // …and snow caps
+          const snowMix = smoothstep(R * 0.06, R * 0.085, h);                    // …and snow caps
           if (snowMix > 0) { cr = lerp(cr, 238, snowMix); cg = lerp(cg, 242, snowMix); cb = lerp(cb, 246, snowMix); }
           if (t < -0.22) {                                       // icy highlands in cold bands
-            const iceMix = smoothstep(R * 0.01, R * 0.04, h) * 0.8;
+            const iceMix = smoothstep(R * 0.008, R * 0.028, h) * 0.8;
             cr = lerp(cr, 206, iceMix); cg = lerp(cg, 224, iceMix); cb = lerp(cb, 236, iceMix);
           }
           // steep slopes → bare rock (two tangent samples of the same field)
@@ -291,36 +329,107 @@ async function buildWorld(P, createNoise2D, onProgress) {
         const u = rng() * 2 - 1, th = rng() * TAU, sr = Math.sqrt(1 - u * u);
         dx = sr * Math.cos(th); dy = u; dz = sr * Math.sin(th);
         if (Math.abs(dy) > 0.8) continue;
-        h = heightRaw(dx, dy, dz);
-        if (h > R * 0.03) break;
+        h = heightSmooth(dx, dy, dz);
+        if (h > R * 0.03) break;                        // inland source: room to run downhill
       }
       if (h <= R * 0.03) continue;
       riverCount++;
-      // tangent basis: t1 = normalize(cross(up, d)), up = y-axis (or x near the poles)
-      const ux = Math.abs(dy) < 0.9 ? 0 : 1, uy = Math.abs(dy) < 0.9 ? 1 : 0, uz = 0;
-      let t1x = uy * dz - uz * dy, t1y = uz * dx - ux * dz, t1z = ux * dy - uy * dx;
-      let l = Math.hypot(t1x, t1y, t1z) || 1; t1x /= l; t1y /= l; t1z /= l;
-      let t2x = dy * t1z - dz * t1y, t2y = dz * t1x - dx * t1z, t2z = dx * t1y - dy * t1x;
       const stepA = 0.7 / R;
-      for (let s = 0; s < 420; s++) {
-        // downhill search over 8 tangent candidates
-        let bestH = h - 0.01, bx = 0, by = 0, bz = 0, found = false;
+      const phase = rng() * TAU;
+      let px = 0, py = 0, pz = 0;                           // previous step tangent
+      let flat = 0;
+      const seen = new Map();                             // self-intersection cut
+      for (let s = 0; s < 600; s++) {
+        // tangent frame re-orthogonalised at the CURRENT direction every step
+        let e1x, e1y, e1z;
+        if (Math.abs(dy) < 0.9) { e1x = dz; e1y = 0; e1z = -dx; }   // cross(ŷ, d)
+        else { e1x = 0; e1y = -dz; e1z = dy; }                      // cross(x̂, d)
+        const e1l = Math.hypot(e1x, e1y, e1z) || 1; e1x /= e1l; e1y /= e1l; e1z /= e1l;
+        const e2x = dy * e1z - dz * e1y, e2y = dz * e1x - dx * e1z, e2z = dx * e1y - dy * e1x;
+        // 8-candidate fan: steepest descent wins when there IS a slope…
+        let bestH = h - 0.004, bx = 0, by = 0, bz = 0, found = false;
+        let mx = 0, my = 0, mz = 0, mBest = -2;            // …momentum candidate otherwise
         for (let k = 0; k < 8; k++) {
           const a = k * TAU / 8;
           const ca = Math.cos(a), sa = Math.sin(a);
-          const tx = t1x * ca + t2x * sa, ty = t1y * ca + t2y * sa, tz = t1z * ca + t2z * sa;
+          const tx = e1x * ca + e2x * sa, ty = e1y * ca + e2y * sa, tz = e1z * ca + e2z * sa;
           const nx = dx * Math.cos(stepA) + tx * Math.sin(stepA);
           const ny = dy * Math.cos(stepA) + ty * Math.sin(stepA);
           const nz = dz * Math.cos(stepA) + tz * Math.sin(stepA);
           const nl = Math.hypot(nx, ny, nz) || 1;
-          const nh = heightRaw(nx / nl, ny / nl, nz / nl);
-          if (nh < bestH) { bestH = nh; bx = nx / nl; by = ny / nl; bz = nz / nl; found = true; }
+          const ux2 = nx / nl, uy2 = ny / nl, uz2 = nz / nl;
+          const nh = heightSmooth(ux2, uy2, uz2);
+          if (nh < bestH) { bestH = nh; bx = ux2; by = uy2; bz = uz2; found = true; }
+          const dot = tx * px + ty * py + tz * pz;
+          if (dot > mBest) { mBest = dot; mx = ux2; my = uy2; mz = uz2; }
         }
-        if (!found) break;
-        dx = bx; dy = by; dz = bz; h = bestH;
-        if (h < -R * 0.005) break;                           // reached the sea
-        const rr = R + h + 0.12;
-        riverPts.push(dx * rr, dy * rr, dz * rr);
+        // finer 32-way probe for the momentum heading (dots only, no height
+        // calls): the 8-way fan quantised the heading by up to 22.5°/step and
+        // the walk spiralled in loops instead of running to the sea
+        {
+          let fb = -2;
+          for (let k = 0; k < 32; k++) {
+            const a = k * TAU / 32;
+            const ca = Math.cos(a), sa = Math.sin(a);
+            const tx = e1x * ca + e2x * sa, ty = e1y * ca + e2y * sa, tz = e1z * ca + e2z * sa;
+            const dot = tx * px + ty * py + tz * pz;
+            if (dot > fb) {
+              fb = dot;
+              const nx = dx * Math.cos(stepA) + tx * Math.sin(stepA);
+              const ny = dy * Math.cos(stepA) + ty * Math.sin(stepA);
+              const nz = dz * Math.cos(stepA) + tz * Math.sin(stepA);
+              const nl = Math.hypot(nx, ny, nz) || 1;
+              mx = nx / nl; my = ny / nl; mz = nz / nl;
+            }
+          }
+        }
+        let tx2, ty2, tz2;
+        if (found) {
+          flat = 0;
+          const bdot = bx * dx + by * dy + bz * dz;        // tangent part of the step
+          tx2 = bx - dx * bdot; ty2 = by - dy * bdot; tz2 = bz - dz * bdot;
+        } else {
+          // flat ground (the continents are flat now): keep the previous
+          // heading dead straight — meander is applied at push time instead,
+          // because folding wobble into the walk made the heading feedback-
+          // loop and the river spiralled in place
+          flat++;
+          if (flat > 500) break;
+          // the momentum candidate is a DIRECTION (~radial): strip the d
+          // component to get its tangent, else the step cancels and the walk
+          // freezes in place pumping duplicate points
+          const mdot = mx * dx + my * dy + mz * dz;
+          const qx = mx - dx * mdot, qy = my - dy * mdot, qz = mz - dz * mdot;
+          const ql = Math.hypot(qx, qy, qz) || 1;
+          tx2 = qx / ql; ty2 = qy / ql; tz2 = qz / ql;
+          px = tx2; py = ty2; pz = tz2;
+        }
+        const tl = Math.hypot(tx2, ty2, tz2) || 1;
+        tx2 /= tl; ty2 /= tl; tz2 /= tl;
+        if (found) { px = tx2; py = ty2; pz = tz2; }
+        dx = dx * Math.cos(stepA) + tx2 * Math.sin(stepA);
+        dy = dy * Math.cos(stepA) + ty2 * Math.sin(stepA);
+        dz = dz * Math.cos(stepA) + tz2 * Math.sin(stepA);
+        const dl = Math.hypot(dx, dy, dz) || 1; dx /= dl; dy /= dl; dz /= dl;
+        // self-intersection cut: walking back into our own track means we are
+        // spiralling in a basin — end the river there (it died in a lake)
+        if (s > 30) {
+          const ck = ((Math.floor(dx * 70) + 70) * 141 + (Math.floor(dy * 70) + 70)) * 141 + (Math.floor(dz * 70) + 70);
+          if (seen.has(ck)) break;
+        }
+        seen.set(((Math.floor(dx * 70) + 70) * 141 + (Math.floor(dy * 70) + 70)) * 141 + (Math.floor(dz * 70) + 70), s);
+        h = heightSmooth(dx, dy, dz);
+        const hr = heightRaw(dx, dy, dz);
+        if (hr < 0) break;                                   // reached the sea
+        const rr = R + hr + 0.12;
+        // deterministic meander: slide the point sideways (perpendicular to
+        // travel) by a seeded sine of arc length — sinuous channels without
+        // feeding wobble back into the walk heading
+        const qx2 = dy * pz - dz * py, qy2 = dz * px - dx * pz, qz2 = dx * py - dy * px;
+        const off = Math.sin(s * 0.11 + phase) * 2.6;
+        const mx2 = dx + qx2 * off / R, my2 = dy + qy2 * off / R, mz2 = dz + qz2 * off / R;
+        const ml = Math.hypot(mx2, my2, mz2) || 1;
+        riverPts.push(mx2 / ml * rr, my2 / ml * rr, mz2 / ml * rr);
       }
     }
   }
@@ -351,7 +460,8 @@ async function buildWorld(P, createNoise2D, onProgress) {
       arr.push(k);
     }
     const COSC = Math.cos(0.034);            // ~4 units half-width: continuous channel
-    for (let vi = 0; vi < nv; vi++) {
+    const sunk = new Uint8Array(nv);         // sink each vertex ONCE: converging
+    for (let vi = 0; vi < nv; vi++) {        // rivers would otherwise stack dips
       const x = pos[vi * 3], y = pos[vi * 3 + 1], z = pos[vi * 3 + 2];
       const dv = Math.hypot(x, y, z) || 1;
       const ux = x / dv, uy = y / dv, uz = z / dv;
@@ -362,9 +472,12 @@ async function buildWorld(P, createNoise2D, onProgress) {
         for (const k of arr) {
           if (ux * ru[k * 3] + uy * ru[k * 3 + 1] + uz * ru[k * 3 + 2] < COSC) continue;
           if (Math.abs(dv - rr[k]) > 7) continue;
-          pos[vi * 3] -= ux * 0.7;
-          pos[vi * 3 + 1] -= uy * 0.7;
-          pos[vi * 3 + 2] -= uz * 0.7;
+          if (!sunk[vi]) {
+            sunk[vi] = 1;
+            pos[vi * 3] -= ux * 0.7;
+            pos[vi * 3 + 1] -= uy * 0.7;
+            pos[vi * 3 + 2] -= uz * 0.7;
+          }
           col[vi * 3] = 64 / 255; col[vi * 3 + 1] = 116 / 255; col[vi * 3 + 2] = 178 / 255;
         }
       }
@@ -628,7 +741,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
   // → 4) fleet → 5) satellites → 6) landmarks.  Fixed order = same planet.
 
   function stepRiversCities() {
-    carveRivers();
+    // rivers were carved + painted before this step ran; do NOT re-walk here
     const place = (n, fn, minAng) => { for (let i = 0; i < n; i++) { const s = findSite(R * 0.004, minAng); if (!s) break; fn(s); } };
     place(P.counts.city, genCity, 0.17);
     place(P.counts.solar, genSolar, 0.11);
@@ -1296,7 +1409,9 @@ function buildStructures(world) {
     for (let pi = 0; pi < g.list.length; pi++) {
       const p = g.list[pi];
       const s = world.sites[p.s];
-      _m1.makeBasis(_v1.set(s.rx, s.ry, s.rz), _v2.set(s.ux, s.uy, s.uz), _v3.set(s.fx, s.fy, s.fz));
+      // right-handed basis (x=r, y=up, z=r×up = -f): the site's f = u×r makes
+      // (r,u,f) left-handed, and a reflection matrix extracts a bogus rotation
+      _m1.makeBasis(_v1.set(s.rx, s.ry, s.rz), _v2.set(s.ux, s.uy, s.uz), _v3.set(-s.fx, -s.fy, -s.fz));
       _q1.setFromRotationMatrix(_m1);
       if (p.tilt) { _q2.setFromAxisAngle(_v1.set(1, 0, 0), p.tilt); _q1.multiply(_q2); }
       dummy.position.set(
@@ -1640,6 +1755,9 @@ function frame() {
     controls.minDistance = world.R * 1.15;                                 // planet fills the view
     controls.maxDistance = world.R * 7;
     controls.target.set(0, 0, 0);
+    if (P.cam) {   // ?cam=x,y,z restores a saved view (planet-local, spin-proof)
+      camera.position.set(P.cam[0], P.cam[1], P.cam[2]).applyAxisAngle(_v1.set(0, 1, 0), spin0);
+    }
     controls.update();
 
     buildPlanetMeshes(world);
@@ -1659,6 +1777,25 @@ function frame() {
       const q2 = new URLSearchParams(location.search);
       q2.set('seed', String(Math.floor(Math.random() * 2147483647)));
       location.search = q2.toString();
+    });
+    // "Copy view": hand back a URL that restores exactly this camera angle.
+    // Coords are planet-local (rotation removed), plus the baked spin phase,
+    // so the saved view lands identically regardless of when you load it.
+    const btnCam = document.getElementById('btnCam');
+    btnCam.addEventListener('click', () => {
+      const local = planetGroup.worldToLocal(camera.position.clone());
+      const q2 = new URLSearchParams(location.search);
+      q2.set('seed', String(P.seed));
+      q2.set('size', String(P.size));
+      q2.set('daylen', String(P.daylen));
+      const phase = (((spin0 + _tElapsed * TAU / Math.max(1, P.daylen)) / TAU) % 1 + 1) % 1;
+      q2.set('tod', phase.toFixed(4));
+      q2.set('cam', local.toArray().map(v => v.toFixed(2)).join(','));
+      const url = location.href.split('?')[0] + '?' + q2.toString();
+      const flash = () => { btnCam.textContent = 'Copied!'; setTimeout(() => { btnCam.textContent = 'Copy view'; }, 1200); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(flash, () => { console.info(url); flash(); });
+      } else { console.info(url); flash(); }
     });
     panelEl.hidden = false;
 
