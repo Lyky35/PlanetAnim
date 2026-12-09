@@ -1113,7 +1113,10 @@ scene.add(sky);
 // --- atmosphere rim -----------------------------------------------------------
 const atmoMat = new THREE.ShaderMaterial({
   transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
-  uniforms: { c: { value: new THREE.Color(0x4488ff) }, i: { value: 0.4 } },
+  uniforms: {
+    c: { value: new THREE.Color(0x4488ff) }, i: { value: 0.34 },
+    uSun: { value: new THREE.Vector3(1, 0, 0) }
+  },
   vertexShader: `
     varying vec3 vN, vV;
     void main() {
@@ -1123,11 +1126,14 @@ const atmoMat = new THREE.ShaderMaterial({
       gl_Position = projectionMatrix * viewMatrix * wp;
     }`,
   fragmentShader: `
-    uniform vec3 c; uniform float i;
+    uniform vec3 c, uSun; uniform float i;
     varying vec3 vN, vV;
     void main() {
       float f = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 3.0);
-      gl_FragColor = vec4(c * f * i, 1.0);
+      // rim light is scattered sunlight: strong on the sun-side limb,
+      // nearly gone on the night limb so the dark side stays dark
+      float sunSide = 0.12 + 0.88 * max(dot(normalize(vN), normalize(uSun)), 0.0);
+      gl_FragColor = vec4(c * f * i * sunSide, 1.0);
     }`
 });
 let atmo = null;   // sized once the world exists
@@ -1263,7 +1269,9 @@ function makeCloudMat(tex, R) {
           float sh = sampleCloud(q, fac).a;
           float sun = max(dot(normalize(p), sd), 0.0);
           float crown = 0.50 + 1.00 * s.r;     // baked crown/base shading
-          float lit = (0.20 + 1.25 * sun) * crown
+          // night floor near zero: the far side must read as night, not grey
+          // daylight — city-light haze below carries the dark hemisphere
+          float lit = (0.045 + 1.30 * sun) * crown
                     * (1.0 - 0.65 * smoothstep(0.10, 0.60, sh));
           float sig = w * k;
           acc += T * sig * vec3(1.0, 0.99, 0.97) * lit;
@@ -1280,7 +1288,7 @@ function makeCloudMat(tex, R) {
         vec4 s0 = sampleCloud(ro, fac);
         float w0 = smoothstep(0.08, 0.40, s0.a);
         float sun0 = max(dot(normalize(ro), sd), 0.0);
-        float lit0 = (0.30 + 1.15 * sun0) * (0.5 + 0.9 * s0.r);
+        float lit0 = (0.05 + 1.25 * sun0) * (0.5 + 0.9 * s0.r);
         vec3 col = acc * sil + vec3(1.0, 0.99, 0.97) * lit0 * w0 * (1.0 - sil);
         float al = (1.0 - T) * sil + w0 * 0.92 * (1.0 - sil);
         if (al < 0.004) discard;
@@ -2503,20 +2511,27 @@ let _tElapsed = 0;
 // planet spinning beneath it (one turn per `daylen` seconds).
 const spin0 = (((P.tod % 1) + 1) % 1) * TAU;
 const SUN = (() => {
-  const v = new THREE.Vector3(2.15, 0.68, 1.26).normalize();     // start camera dir
-  v.applyAxisAngle(_v1.set(0, 1, 0), -spin0);                    // into planet space
+  // A FIXED star in world space, anchored to the default view's camera
+  // placement (the 0.2917 phase). The old code derived the sun by rotating
+  // the camera dir by -spin0, which pinned day onto whatever side the
+  // camera was on; now the hemisphere away from this star stays dark at any
+  // spin or camera position, and ?tod= turns the planet under it like a
+  // real time-of-day knob.
+  const v = new THREE.Vector3(-240.87, 129.71, 88.69).normalize(); // home camera dir
+  v.applyAxisAngle(_v1.set(0, 1, 0), 0.2917 * TAU);              // default view's world dir
   v.applyAxisAngle(_v1.set(0, 1, 0), 0.55);                      // off to one side…
   v.y += 0.34;                                                   // …and above the rim
   return v.normalize();
 })();
 uSunDir.value.copy(SUN);
 skyMat.uniforms.sunDir.value.copy(SUN);
+atmoMat.uniforms.uSun.value.copy(SUN);
 skyMat.uniforms.topColor.value.setHex(0x020309);                 // deep space…
 skyMat.uniforms.horizonColor.value.setHex(0x070b16);             // …not atmosphere
 skyMat.uniforms.sunColor.value.setHex(0xffd9a0);
 sun.color.setHex(0xfff3e0);
 moonLight.intensity = 0.16;
-hemi.intensity = 0.45;
+hemi.intensity = 0.25;   // low: a flat fill this bright washes out night
 matGlowShip.color.setScalar(1);
 
 function frame() {
@@ -2541,7 +2556,6 @@ function frame() {
   sky.position.copy(camera.position);
 
   bloomPass.strength = P.bloom * (1 + camNight * 0.45);
-  if (atmo) atmoMat.uniforms.i.value = 0.30 + camNight * 0.10;
 
   // the planet is the only thing that spins; the cloud shells ride inside it
   // and drift on their own through the wind-belt shader scroll

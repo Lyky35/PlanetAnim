@@ -271,6 +271,16 @@ POST-SPEC UPDATES (owner direction, after the first release)
   haze below the raymarch's knee: clouds stay visible right to the edge,
   grazing chords no longer speckle, and the tangent-chord cap keeps the ring
   soft.
+- Real night side (owner request): the sun used to be derived by rotating the
+  camera direction by −spin0, which pinned day onto whichever side the camera
+  faced forever. It is now a fixed star anchored to the default view's camera
+  placement: the hemisphere away from it stays dark at any spin or camera
+  position, and ?tod= turns the planet under the star like a time-of-day knob.
+  Night is night: the cloud volume's night floor dropped 0.20 → 0.045 (the
+  grey "daylight" clouds are gone), the flat hemisphere fill dropped 0.45 →
+  0.25, and the atmosphere rim is now gated by the sun — bright on the sun-side
+  limb, nearly absent on the night limb. City lights and the warm cloud-base
+  haze still carry the dark hemisphere.
 - Options menu (owner request): gear button top-right opens a drawer with
   camera presets (Overview / Close orbit / Polar, rotated with the planet's
   spin) and count sliders for structures, fleet and sky objects, each bounded
