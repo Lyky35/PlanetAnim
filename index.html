@@ -21,6 +21,17 @@
   #panel button:hover{background:#2a4d9e}
   #hint{position:fixed;right:12px;bottom:10px;z-index:10;font-size:11px;color:#aeb9d0;letter-spacing:.06em;text-shadow:0 1px 2px rgba(4,8,16,.9),0 0 8px rgba(4,8,16,.55)}
   #stats{position:fixed;left:12px;bottom:10px;z-index:10;font-size:11px;color:#aeb9d0;font-family:ui-monospace,Menlo,Consolas,monospace;text-shadow:0 1px 2px rgba(4,8,16,.9),0 0 8px rgba(4,8,16,.55)}
+  #btnOpts{position:fixed;top:12px;right:12px;z-index:11;width:34px;height:34px;background:#101a30d9;color:#9fc2ff;border:1px solid #3f6fd4;border-radius:8px;font-size:16px;line-height:1;cursor:pointer}
+  #btnOpts:hover{background:#1d3a7a}
+  #opts{position:fixed;top:54px;right:12px;z-index:11;width:272px;max-height:calc(100vh - 76px);overflow-y:auto;background:#0b1226f0;border:1px solid #2a4d9e;border-radius:10px;padding:12px 14px;color:#c8d4ea;font-size:12px}
+  #opts h3{margin:12px 0 6px;font-size:10px;letter-spacing:.14em;color:#7fa3e8;text-transform:uppercase}
+  #opts h3:first-child{margin-top:0}
+  #opts button{background:#1d3a7a;color:#dfe7f5;border:1px solid #3f6fd4;border-radius:6px;padding:4px 9px;font-size:11px;cursor:pointer;margin:0 5px 5px 0}
+  #opts button:hover{background:#2a4d9e}
+  .crow{display:flex;align-items:center;gap:7px;margin:3px 0}
+  .crow label{flex:0 0 92px;color:#aeb9d0}
+  .crow input[type=range]{flex:1;min-width:0;accent-color:#3f6fd4;height:14px}
+  .crow output{flex:0 0 24px;text-align:right;color:#dfe7f5;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
 </style>
 <script type="importmap">
 { "imports": {
@@ -38,6 +49,18 @@
   <span id="pInfo"></span><br>
   <button id="btnNew" title="Reload the page with a random seed">New Planet</button>
   <button id="btnCam" title="Copy a URL that restores this camera view (?cam= planet-local coords)">Copy view</button>
+  <button id="btnOptsToggle" title="Options: camera presets and ship/build counts">Options</button>
+</div>
+<button id="btnOpts" title="Options" hidden>⚙</button>
+<div id="opts" hidden>
+  <h3>Camera preset</h3>
+  <div id="camPresets"></div>
+  <h3>Build amounts</h3>
+  <div id="cntRows"></div>
+  <div style="margin-top:10px">
+    <button id="btnApply" title="Rebuild the planet with these amounts">Apply</button>
+    <button id="btnReset" title="Back to the default amounts">Reset</button>
+  </div>
 </div>
 <div id="hint">drag: orbit &nbsp;·&nbsp; wheel: zoom &nbsp;·&nbsp; right-drag: pan</div>
 <div id="stats"></div>
@@ -131,6 +154,15 @@ function ridged(x, y, z, f, fn, oct) {
   for (let i = 0; i < oct; i++) { const n = 1 - Math.abs(sphereNoise(x, y, z, f, fn)); a += amp * n * n; t += amp; amp *= 0.5; f *= 2.11; }
   return a / t;
 }
+// fleet units, nose-to-stern — pure numbers, so the generator can size the
+// formation spacing from them and the hull builders scale the unit models by
+// the same table. Lives in the pure region on purpose (no THREE here).
+const SHIP_LEN = {
+  spacedock: 8.0, lightfighter: 2.2, heavyfighter: 2.6, bomber: 3.2, pathfinder: 3.6,
+  cruiser: 6.5, destroyer: 5.5, battlecruiser: 8.0, battleship: 9.0,
+  reaper: 8.0, smallcargo: 5.5, largecargo: 8.0, colonyship: 9.0,
+  recycler: 6.5, deathstar: 10.0
+};
 // buildWorld runs the whole deterministic pipeline. Fixed generator order:
 // terrain → river → cities + lights → fleet → satellites → landmarks.
 async function buildWorld(P, createNoise2D, onProgress) {
@@ -296,7 +328,9 @@ async function buildWorld(P, createNoise2D, onProgress) {
   // through it: shallow shelves look light, deeps look dark). Hot planets get
   // a lava overlay: same topology, per-vertex alpha, a touch above the water.
   function buildOcean() {
-    const W = 144, H = 72;
+    // finer grid than the old 144×72: coastlines stop reading as jagged
+    // decals and the swell mottle stops reading as flat blue splats
+    const W = 256, H = 128;
     const rw = R * 0.9995;
     const nv = (H + 1) * W;
     const pos = new Float32Array(nv * 3);
@@ -309,12 +343,18 @@ async function buildWorld(P, createNoise2D, onProgress) {
         const ph = ix / W * TAU;
         const nx = sth * Math.cos(ph), ny = cth, nz = sth * Math.sin(ph);
         pos[vi * 3] = nx * rw; pos[vi * 3 + 1] = ny * rw; pos[vi * 3 + 2] = nz * rw;
+        // saturated water blue with a gentle swell mottle, plus a turquoise
+        // continental shelf wherever the terrain dips just below sea level —
+        // coastlines read as water edges instead of hard splat boundaries
         const m = 0.5 + 0.5 * sphereNoise(nx, ny, nz, 13.7, nD);
-        col[vi * 3] = lerp(18, 38, m) / 255;
-        col[vi * 3 + 1] = lerp(56, 96, m) / 255;
-        col[vi * 3 + 2] = lerp(108, 158, m) / 255;
-        const t = tempRaw(nx, ny, nz);
         const h = heightRaw(nx, ny, nz);
+        const shal = smoothstep(-R * 0.010, -R * 0.0015, h);
+        const mott = 0.88 + 0.24 * m;
+        const cr = lerp(16, 30, m) * mott, cg = lerp(52, 78, m) * mott, cb = lerp(112, 152, m) * mott;
+        col[vi * 3] = lerp(cr, 56, shal) / 255;
+        col[vi * 3 + 1] = lerp(cg, 146, shal) / 255;
+        col[vi * 3 + 2] = lerp(cb, 168, shal) / 255;
+        const t = tempRaw(nx, ny, nz);
         lavaA[vi] = smoothstep(0.93, 0.972, t) * smoothstep(R * 0.004, -R * 0.002, h);
       }
     }
@@ -778,9 +818,12 @@ async function buildWorld(P, createNoise2D, onProgress) {
   const SHIP_ORDER = ['spacedock', 'lightfighter', 'heavyfighter', 'cruiser', 'battleship',
     'battlecruiser', 'bomber', 'destroyer', 'deathstar', 'reaper', 'pathfinder',
     'smallcargo', 'largecargo', 'colonyship', 'recycler'];
-  // formation offsets in the orbit frame: [along-track, plane-normal, radial]
-  function formation(m, fleetIdx) {
-    const sp = 4.2;
+  // formation offsets in the orbit frame: [along-track, plane-normal, radial].
+  // Spacing scales with the class length so hulls of any size fly clear of
+  // each other — a fixed gap once let 9-unit battleships interpenetrate.
+  function formation(m, fleetIdx, type) {
+    const L = SHIP_LEN[type] || 6;
+    const sp = L * 1.55 + 1.2;
     const pat = fleetIdx % 3;
     const mem = [[0, 0, 0]];
     for (let i = 1; i < m; i++) {
@@ -796,7 +839,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
       while (n > 0) {                                   // fleets of up to six
         const take = Math.min(n, 6);
         n -= take;
-        pushOrbit(key, take === 1 ? null : formation(take, allOrbit.length));
+        pushOrbit(key, take === 1 ? null : formation(take, allOrbit.length, key));
       }
     }
     for (let i = 0; i < P.counts.satellites; i++) pushOrbit('satellite');
@@ -874,6 +917,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
     const nMtn = 2 + Math.floor(rng() * 4);
     for (let i = 0; i < nMtn; i++) { const s = findSite(R * 0.02, 0.2); if (s) genMountain(s); }
     // small shields: NOT random — attached to existing city/factory clusters
+    let smallRmax = 0;
     if (clusters.length) {
       const nSh = Math.min(clusters.length, 2 + Math.floor(rng() * 3));
       const used = new Set();
@@ -884,11 +928,16 @@ async function buildWorld(P, createNoise2D, onProgress) {
         used.add(ci);
         const c = clusters[ci];
         genShieldSpire(c.s, false);
+        const sr = (c.half * 1.35 + 5) * BS;
+        smallRmax = Math.max(smallRmax, sr);
         shields.push({ x: c.s.A[0] + c.s.ux, y: c.s.A[1] + c.s.uy, z: c.s.A[2] + c.s.uz,
           nx: c.s.dx, ny: c.s.dy, nz: c.s.dz,
-          r: (c.half * 1.35 + 5) * BS, kind: 'small', phase: rng() * TAU });
+          r: sr, kind: 'small', phase: rng() * TAU });
       }
     }
+    // large shields stay at most 4× the small ones — an unbounded R-scale bubble
+    // once read as a blue splat smeared across whole continents
+    const bigCap = smallRmax > 0 ? smallRmax * 4 : R * 0.055;
     const nBig = 1 + (rng() < 0.5 ? 1 : 0);
     for (let i = 0; i < nBig; i++) {
       const s = findSite(R * 0.008, 0.5);
@@ -896,7 +945,7 @@ async function buildWorld(P, createNoise2D, onProgress) {
       genShieldSpire(s, true);
       shields.push({ x: s.A[0] + s.ux * 2, y: s.A[1] + s.uy * 2, z: s.A[2] + s.uz * 2,
         nx: s.dx, ny: s.dy, nz: s.dz,
-        r: R * (0.30 + rng() * 0.15), kind: 'large', phase: rng() * TAU });
+        r: Math.min(R * (0.30 + rng() * 0.15), bigCap), kind: 'large', phase: rng() * TAU });
     }
   }
   // --- run -----------------------------------------------------------------------
@@ -1290,16 +1339,16 @@ async function makeCloudTexture(setProgress) {
         // fbm near its mean with no mask is what reads as spaghetti.
         const cv = 0.62 * n3(dx * 1.05 + 11.7, dy * 1.05 - 4.2, dz * 1.05 + 7.9)
                  + 0.38 * n3(dx * 2.2 - 8.8, dy * 2.2 + 3.3, dz * 2.2 - 1.6);
-        const cov = smoothstep(-0.30, 0.35, cv);
+        const cov = smoothstep(-0.55, 0.30, cv);
         // inside a system: dense billowy deck with puff cores; outside it the
         // fair-weather cumulus breaks into discrete humulis fields — a mottled
         // low-frequency mask alone still reads as a grey film over the ocean,
         // so a second cell-frequency gate cuts the deck into scattered puffs
-        const mott = smoothstep(0.10, 0.60, n3(dx * 1.7 - 3.3, dy * 1.7 + 8.1, dz * 1.7 - 5.2));
-        const cells = smoothstep(0.35, 0.70, n3(dx * 4.3 + 2.2, dy * 4.3 - 6.4, dz * 4.3 + 9.1));
-        const d = (cov * Math.max(smoothstep(-0.05, 0.32, a / tot),
-          0.85 * smoothstep(0.26, 0.50, a / tot))
-          + (1 - cov) * 0.85 * mott * cells * smoothstep(0.18, 0.45, a / tot)) * pol;
+        const mott = smoothstep(0.04, 0.52, n3(dx * 1.7 - 3.3, dy * 1.7 + 8.1, dz * 1.7 - 5.2));
+        const cells = smoothstep(0.26, 0.62, n3(dx * 4.3 + 2.2, dy * 4.3 - 6.4, dz * 4.3 + 9.1));
+        const d = (cov * Math.max(smoothstep(-0.14, 0.26, a / tot),
+          0.9 * smoothstep(0.20, 0.44, a / tot))
+          + (1 - cov) * 0.85 * mott * cells * smoothstep(0.12, 0.38, a / tot)) * pol;
         // baked crown shading with real contrast: deck rims stay grey, puff
         // cores go bright, so the volume shader has relief to light with
         const sh = 0.50 + 0.50 * smoothstep(0.10, 0.85, a / tot);
@@ -1333,15 +1382,16 @@ function addBox(T, x, y, z, sx, sy, sz, rgb, glow) {
   const base = glow ? T.gv : T.v;
   for (let fi = 0; fi < 6; fi++) {
     const f = CUBE_F[fi];
+    const fb = base + fi * 4; // each face owns its own 4 corners
     for (let ci = 0; ci < 4; ci++) {
       const c = f.c[ci];
       P.push(x + c[0] * sx, y + c[1] * sy, z + c[2] * sz);
       N.push(f.n[0], f.n[1], f.n[2]);
       Co.push(rgb[0], rgb[1], rgb[2]);
     }
-    I.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    I.push(fb, fb + 1, fb + 2, fb, fb + 2, fb + 3);
   }
-  if (glow) T.gv += 4; else T.v += 4;
+  if (glow) T.gv += 24; else T.v += 24;
 }
 function finishT(T, glow) {
   const g = new THREE.BufferGeometry();
@@ -1356,7 +1406,7 @@ function specColor(hex) { _cHex.setHex(hex); return [_cHex.r, _cHex.g, _cHex.b];
 // hull palettes
 const HULL = 0x9aa3ad, HULL2 = 0x6c757f, DARK = 0x3a4048, MET = 0x8f97a3,
   ACC = 0xc2453e, ACC2 = 0x3a6fb0, ENG = 0xff8a3d, ION = 0x66d4ff, WIN = 0xffd27a,
-  GRN = 0x62ff9a, RED = 0xff5a5a, PNL = 0x1a2b63, SAIL = 0x23262c;
+  GRN = 0x62ff9a, RED = 0xff5a5a, PNL = 0x1a2b63, SAIL = 0x23262c, SOL = 0x3565c0;
 
 // every ship flies nose-first along +z; last element = glow part (night lights)
 const MODELS = {
@@ -1368,13 +1418,21 @@ const MODELS = {
     [-6.6, 0, 0, 2.6, 0.1, 2.0, PNL], [6.6, 0, 0, 2.6, 0.1, 2.0, PNL],
     [0, 4.6, 2, 0.2, 2.6, 0.2, MET], [0, 6.0, 2, 0.35, 0.35, 0.35, RED, 1]],
   satellite: [
-    [0, 0, 0, 0.9, 0.9, 1.2, HULL],
-    [-2.0, 0, 0, 3.0, 0.08, 1.1, PNL], [2.0, 0, 0, 3.0, 0.08, 1.1, PNL],
-    [0, 0, 0.75, 0.3, 0.3, 0.3, MET], [0, 0.65, 0, 0.25, 0.25, 0.25, RED, 1]],
+    // chrome bus + outstretched wings: frame booms, cell fields and bright
+    // grid stripes so the panels read as solar arrays (and glint) at any range
+    [0, 0, 0, 1.0, 1.0, 1.5, MET],
+    [0, 0, 0.85, 0.55, 0.55, 0.35, HULL],
+    [-0.75, 0, 0, 0.5, 0.06, 1.5, MET], [0.75, 0, 0, 0.5, 0.06, 1.5, MET],
+    [-2.6, 0, 0, 3.2, 0.07, 1.5, SOL], [2.6, 0, 0, 3.2, 0.07, 1.5, SOL],
+    [-2.6, 0, 0.5, 3.2, 0.09, 0.10, MET], [-2.6, 0, -0.5, 3.2, 0.09, 0.10, MET],
+    [2.6, 0, 0.5, 3.2, 0.09, 0.10, MET], [2.6, 0, -0.5, 3.2, 0.09, 0.10, MET],
+    [-2.6, 0, 0, 0.10, 0.09, 1.5, MET], [2.6, 0, 0, 0.10, 0.09, 1.5, MET],
+    [0, 0.75, 0.2, 0.5, 0.10, 0.5, HULL2], [0, 0.52, 0.2, 0.16, 0.34, 0.16, MET],
+    [0, -0.7, -0.5, 0.22, 0.22, 0.22, RED, 1]],
   spysat: [
     [0, 0, 0, 1.0, 1.0, 1.4, DARK], [0, 0.85, 0.2, 1.6, 0.14, 1.6, HULL2],
     [0, 0, 1.3, 0.12, 0.12, 1.2, MET],
-    [-1.4, 0, 0, 1.6, 0.08, 0.9, PNL], [1.4, 0, 0, 1.6, 0.08, 0.9, PNL],
+    [-1.4, 0, 0, 1.6, 0.08, 0.9, SOL], [1.4, 0, 0, 1.6, 0.08, 0.9, SOL],
     [0, -0.62, -0.4, 0.3, 0.3, 0.3, GRN, 1]],
   flyer: [
     [0, 0, 0, 0.7, 0.4, 1.8, HULL], [0, 0.24, 0.5, 0.4, 0.22, 0.6, DARK],
@@ -1461,7 +1519,7 @@ const STRUCT_COL = {
 };
 const matTerrain = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.94, metalness: 0 });
 const matOcean = new THREE.MeshStandardMaterial({
-  vertexColors: true, transparent: true, opacity: 0.82,
+  vertexColors: true, transparent: true, opacity: 0.92,
   roughness: 0.16, metalness: 0.04, depthWrite: false
 });
 const matLava = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false });
@@ -1469,8 +1527,8 @@ const matPlain = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.
 // solar panels: polished silicon — near-mirror metal so the sky panorama
 // reflects off them like glass (envMap wired in once the PMREM exists)
 const matPanel = new THREE.MeshPhysicalMaterial({
-  color: 0xffffff, roughness: 0.12, metalness: 0.9,
-  clearcoat: 0.7, clearcoatRoughness: 0.1, envMapIntensity: 1.6
+  color: 0xffffff, roughness: 0.10, metalness: 0.9,
+  clearcoat: 0.7, clearcoatRoughness: 0.08, envMapIntensity: 2.2
 });
 const matGlowS = new THREE.MeshBasicMaterial({ color: 0xffffff });
 // Buildings carry procedural windows: the grid is computed in world units from
@@ -1520,9 +1578,11 @@ const matGlowShip = new THREE.MeshBasicMaterial({
 // solar satellites: chrome + glass panels, genuinely reflective. A bare metal
 // in front of black space reads as a dead grey box (no diffuse, no glint), so
 // a clearcoat dielectric layer adds the sun glint that sells the glass look.
+// High env intensity + low roughness: the panels throw real sun glints and
+// mirror the Milky Way panorama instead of drinking the light.
 const matSatChrome = new THREE.MeshPhysicalMaterial({
-  vertexColors: true, metalness: 0.55, roughness: 0.3,
-  clearcoat: 1.0, clearcoatRoughness: 0.12, envMapIntensity: 1.6
+  vertexColors: true, metalness: 0.82, roughness: 0.22,
+  clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 3.2
 });
 // materials that light up once the sky PMREM environment exists
 const ENV_TARGETS = [matPanel, matSatChrome];
@@ -1671,12 +1731,6 @@ function buildStructures(world) {
 // explorers, long cruisers with nacelles, sponson destroyers, modular
 // battlecruisers, low-slung grey battleships, faceted stealth reapers, ribbed
 // pod haulers, container trains, habitat saucers and claw tugs.
-const SHIP_LEN = {   // fleet units, nose-to-stern
-  lightfighter: 2.2, heavyfighter: 2.6, bomber: 3.2, pathfinder: 3.6,
-  cruiser: 6.5, destroyer: 5.5, battlecruiser: 8.0, battleship: 9.0,
-  reaper: 8.0, smallcargo: 5.5, largecargo: 8.0, colonyship: 9.0,
-  recycler: 6.5
-};
 const SHIP_BUILD = {
   lightfighter: fighterHull, heavyfighter: heavyHull, bomber: bomberHull,
   pathfinder: pathHull, cruiser: cruiserHull, destroyer: destroyHull,
@@ -1818,8 +1872,12 @@ function fighterHull(T) {
     if (s < 0) mirrorX(g);
     addGeo(T, g, specColor(HULL2), false);
     g.dispose();
+    // wingtip pod: carries the nav lamp and breaks the straight wing line
+    addBox(T, s * 0.29, 0, -0.33, 0.055, 0.055, 0.17, specColor(DARK), 0);
   }
-  addFin(T, [[-0.46, 0.02], [-0.34, 0.15], [-0.26, 0.15], [-0.22, 0.02]], 0.018, specColor(DARK), 0);
+  // twin tail fins outboard of the spine (single centre fin read as a toy)
+  addFin(T, [[-0.46, 0.02], [-0.36, 0.16], [-0.28, 0.16], [-0.24, 0.02]], 0.016, specColor(DARK), 0.085);
+  addFin(T, [[-0.46, 0.02], [-0.36, 0.16], [-0.28, 0.16], [-0.24, 0.02]], 0.016, specColor(DARK), -0.085);
   canopy(T, 0, 0.062, 0.16, [0.045, 0.035, 0.10]);
   bell(T, 0, 0, -0.50, 0.035);
   navLights(T, 0.30, -0.32);
@@ -2243,6 +2301,153 @@ function buildShields(world) {
   }
 }
 
+// --- options menu + live rebuild ---------------------------------------------------
+// The owner can pre-set camera framing and the amounts of ships/buildings.
+// Changing amounts re-runs the deterministic pipeline (same seed → same terrain)
+// and swaps every mesh: shared geometry/materials survive, per-build ones are
+// disposed. The boot overlay is kept in the DOM and reused for rebuild progress.
+function updateStats(world) {
+  seedEl.textContent = String(P.seed);
+  infoEl.textContent = 'size ' + P.size + ' · ' + world.stats.tris.toLocaleString() +
+    ' tris · built in ' + world.stats.buildMs + ' ms';
+  statsEl.textContent = world.stats.parts.toLocaleString() + ' parts · ' +
+    world.stats.sites + ' sites · ' + world.stats.rivers + ' rivers · ' +
+    world.fleet.length + ' orbitals · ' + world.flyers.length + ' flyers';
+}
+let _rebuilding = false;
+function disposeBuilt() {
+  const sharedGeo = new Set(Object.values(STRUCT_GEO));
+  const sharedMat = new Set([matTerrain, matOcean, matLava, atmoMat, matShip, matGlowShip,
+    matSatChrome, ...Object.values(STRUCT_MATS)]);
+  for (const ch of [...planetGroup.children]) {
+    planetGroup.remove(ch);
+    if (ch.geometry && !sharedGeo.has(ch.geometry)) ch.geometry.dispose();
+    if (ch.material) {
+      for (const m of (Array.isArray(ch.material) ? ch.material : [ch.material]))
+        if (!sharedMat.has(m)) m.dispose();
+    }
+  }
+  for (const grp of fleetGroups) {
+    for (const mesh of [grp.body, grp.gim, grp.moon]) {
+      if (!mesh) continue;
+      scene.remove(mesh);
+      if (mesh.geometry && !sharedGeo.has(mesh.geometry)) mesh.geometry.dispose();
+    }
+  }
+  if (atmo) { scene.remove(atmo); atmo.geometry.dispose(); atmo = null; }
+  fleetGroups.length = 0; shieldMeshes.length = 0; boltGroups.length = 0;
+  smokeIM = null; puffData.length = 0;
+  cloudA = null; CLOUD_MAT = null; cloudGlow = null;
+}
+async function rebuildWorld() {
+  if (_rebuilding) return;
+  _rebuilding = true;
+  overlayEl.classList.remove('done');
+  barEl.style.background = '';
+  const setProgress = async (f, label) => {
+    barEl.style.width = (clamp01(f) * 100).toFixed(1) + '%';
+    if (label) phaseEl.textContent = label;
+    await raf();
+  };
+  try {
+    phaseEl.textContent = 'seeding world…';
+    await raf();
+    disposeBuilt();
+    const world = await buildWorld(P, createNoise2D, setProgress);
+    phaseEl.textContent = 'building scene…';
+    await raf();
+    buildPlanetMeshes(world);
+    buildStructures(world);
+    buildFleet(world);
+    buildSmoke(world);
+    buildBolts(world);
+    buildShields(world);
+    updateStats(world);
+  } catch (err) {
+    phaseEl.textContent = 'error: ' + (err && err.message ? err.message : String(err));
+    barEl.style.width = '100%';
+    barEl.style.background = '#c2453e';
+    console.error(err);
+  }
+  overlayEl.classList.add('done');
+  _rebuilding = false;
+}
+const cntInputs = {};
+{
+  // camera presets: planet-local directions, parked at the current distance
+  const wrap = document.getElementById('camPresets');
+  const presets = [
+    ['home', 'Overview', 'The default framing the planet starts from'],
+    ['close', 'Close orbit', 'Low pass along the current view direction'],
+    ['polar', 'Polar', 'Top-down over the north pole']
+  ];
+  for (const [kind, label, title] of presets) {
+    const b = document.createElement('button');
+    b.textContent = label; b.title = title;
+    b.addEventListener('click', () => {
+      let dir;
+      if (kind === 'home') dir = _v1.set(-240.87, 129.71, 88.69).normalize();
+      else if (kind === 'close') dir = _v1.copy(camera.position).normalize();
+      else dir = _v1.set(0.02, 1, 0.02).normalize();
+      dir.applyAxisAngle(_v2.set(0, 1, 0), planetGroup.rotation.y);   // planet-local → world
+      const d = kind === 'close' ? controls.minDistance * 1.18
+        : THREE.MathUtils.clamp(camera.position.length(), controls.minDistance, controls.maxDistance);
+      camera.position.copy(dir).multiplyScalar(d);
+      controls.target.set(0, 0, 0);
+      controls.update();
+    });
+    wrap.appendChild(b);
+  }
+  // amount sliders, grouped like the generator steps
+  const COUNT_UI = [
+    ['Structures', [['city', 'Cities'], ['solar', 'Solar plants'], ['reactor', 'Reactors'],
+      ['shipyard', 'Shipyards'], ['lab', 'Labs'], ['defense', 'Defenses']]],
+    ['Fleet', [['spacedock', 'Space docks'], ['lightfighter', 'Light fighters'],
+      ['heavyfighter', 'Heavy fighters'], ['cruiser', 'Cruisers'], ['battleship', 'Battleships'],
+      ['battlecruiser', 'Battlecruisers'], ['bomber', 'Bombers'], ['destroyer', 'Destroyers'],
+      ['deathstar', 'Death Stars'], ['reaper', 'Reapers'], ['pathfinder', 'Pathfinders'],
+      ['smallcargo', 'Small cargo'], ['largecargo', 'Large cargo'], ['colonyship', 'Colony ships'],
+      ['recycler', 'Recyclers']]],
+    ['Sky', [['satellites', 'Satellites'], ['spysat', 'Spy satellites'], ['moon', 'Moons']]]
+  ];
+  const COUNT_MAX = { deathstar: 3, spacedock: 4, moon: 3, spysat: 16 };
+  const cntRows = document.getElementById('cntRows');
+  for (const [sec, rows] of COUNT_UI) {
+    const h = document.createElement('h3'); h.textContent = sec; cntRows.appendChild(h);
+    for (const [key, label] of rows) {
+      const max = COUNT_MAX[key] || Math.max(6, Math.ceil(DEFAULTS[key] * 2.5));
+      const row = document.createElement('div'); row.className = 'crow';
+      const lab = document.createElement('label');
+      lab.textContent = label; lab.htmlFor = 'cnt_' + key;
+      const inp = document.createElement('input');
+      inp.type = 'range'; inp.min = 0; inp.max = max; inp.step = 1;
+      inp.id = 'cnt_' + key; inp.value = P.counts[key];
+      const out = document.createElement('output'); out.textContent = inp.value;
+      inp.addEventListener('input', () => { out.textContent = inp.value; });
+      row.append(lab, inp, out); cntRows.appendChild(row);
+      cntInputs[key] = { inp, out };
+    }
+  }
+  const optsEl = document.getElementById('opts');
+  const toggle = () => { optsEl.hidden = !optsEl.hidden; };
+  document.getElementById('btnOpts').addEventListener('click', toggle);
+  document.getElementById('btnOptsToggle').addEventListener('click', toggle);
+  document.getElementById('btnReset').addEventListener('click', () => {
+    for (const k of COUNT_KEYS) {
+      cntInputs[k].inp.value = DEFAULTS[k];
+      cntInputs[k].out.textContent = DEFAULTS[k];
+    }
+  });
+  document.getElementById('btnApply').addEventListener('click', async () => {
+    if (_rebuilding) return;
+    for (const k of COUNT_KEYS) {
+      P.counts[k] = clamp(Math.round(parseFloat(cntInputs[k].inp.value)) || 0, 0, 4096);
+    }
+    optsEl.hidden = true;
+    await rebuildWorld();
+  });
+}
+
 // --- orbit pose: position + nose-forward orientation into the shared dummy ----
 // `off` = formation offset [along-track, orbit-plane normal, radial]; members of
 // one fleet share orbit, phase and heading, so the formation flies rigidly.
@@ -2450,12 +2655,7 @@ function frame() {
     buildBolts(world);
     buildShields(world);
 
-    seedEl.textContent = String(P.seed);
-    infoEl.textContent = 'size ' + P.size + ' · ' + world.stats.tris.toLocaleString() +
-      ' tris · built in ' + world.stats.buildMs + ' ms';
-    statsEl.textContent = world.stats.parts.toLocaleString() + ' parts · ' +
-      world.stats.sites + ' sites · ' + world.stats.rivers + ' rivers · ' +
-      world.fleet.length + ' orbitals · ' + world.flyers.length + ' flyers';
+    updateStats(world);
     btnNew.addEventListener('click', () => {
       const q2 = new URLSearchParams(location.search);
       q2.set('seed', String(Math.floor(Math.random() * 2147483647)));
@@ -2490,8 +2690,9 @@ function frame() {
       composer.setSize(window.innerWidth, window.innerHeight);
     });
 
+    // keep the overlay in the DOM (just faded out) so rebuildWorld can reuse it
     overlayEl.classList.add('done');
-    setTimeout(() => overlayEl.remove(), 700);
+    document.getElementById('btnOpts').hidden = false;
     renderer.setAnimationLoop(frame);
   } catch (err) {
     phaseEl.textContent = 'error: ' + (err && err.message ? err.message : String(err));

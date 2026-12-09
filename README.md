@@ -234,6 +234,37 @@ POST-SPEC UPDATES (owner direction, after the first release)
   sky panorama — mirror glints instead of dead grey slabs.
 - ?cam= parsing is lenient: any comma list with at least three finite values
   places the camera, a fourth sets the zoom, anything beyond is ignored.
+- Ocean reads as water, not splats (owner pass): the translucent sea shell got
+  a 256×128 grid (was 144×72) with saturated depth-graded blues, a turquoise
+  shelf ramp mixed in just above sea level, and opacity raised to 0.92 — the
+  old flat slate-blue blobs were this shell showing through inland basins at
+  low resolution and low contrast.
+- Cloud coverage doubled (owner request) by widening the coverage-mask and
+  deck/fair-weather smoothsteps; systems still keep their shape (rigid scroll).
+- Large shields cap at 4× the largest small shield (owner request): small
+  shields generate first and record their radius, large bubbles clamp to
+  4·smallRmax (or 0.055·R when a seed has none) so they never swallow the
+  globe.
+- Fleet formations key their spacing to the class length: the formation
+  stand-off is now 1.55·SHIP_LEN per member (was a fixed 4.2 units), so
+  nine-unit battleships no longer interpenetrate their own hulls.
+- Voxel-box index fix (long-standing): addBox pushed 24 vertices per box but
+  advanced the vertex counter by 4 and indexed every face from the first
+  face's corners, so all box-based parts — satellite wings, space docks,
+  nav lights, window strips, hull pods — rendered as collapsed stale quads.
+  Each face now owns its four corners and the counter advances 24; every
+  model finally shows its real geometry.
+- Solar hardware glints (owner request): satellite and spy-sat wings were
+  rebuilt as outstretched arrays (chrome bus, frame booms, blue cell fields
+  with bright grid stripes) and the chrome/panel materials got lower roughness
+  and higher environment intensity so the panels catch the sun at any range.
+- Fighters grew twin tail fins outboard of the spine and wingtip pods that
+  carry the nav lamps (a single centre fin read as a toy plane).
+- Options menu (owner request): gear button top-right opens a drawer with
+  camera presets (Overview / Close orbit / Polar, rotated with the planet's
+  spin) and count sliders for structures, fleet and sky objects, each bounded
+  by the URL/panel maximums; Apply disposes the built world and rebuilds it
+  live with a progress overlay, reusing the boot overlay's element.
 
 ATTRIBUTIONS
 - Sky panorama: "The Entire Sky in One Picture" — ESO, S. Brunier et al.,
