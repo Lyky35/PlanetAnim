@@ -1208,9 +1208,16 @@ function makeCloudMat(tex, R) {
         return vec2(fract(atan(d.z, -d.x) / TAU - uWindTime * windBelt(0.0)),
                     1.0 - acos(clamp(d.y, -1.0, 1.0)) / PI);
       }
-      vec4 sampleCloud(vec3 p) {
-        return textureLod(uCloudTex, cloudUv(p / length(p)),
-                          clamp(1.0 + log2(length(uCamObj) / 287.0), 0.5, 4.0));
+      vec4 sampleCloud(vec3 p, float graze) {
+        vec3 d = p / length(p);
+        // two aliasing guards on top of the distance lod: equirectangular
+        // texels converge at the pole (speckled star), and grazing rays sweep
+        // huge uv footprints per pixel at the limb (speckled fringe) — both
+        // get an explicit mip bump so the edges stay a soft white haze
+        float lod = clamp(1.0 + log2(length(uCamObj) / 287.0), 0.5, 4.0)
+                  + 2.5 * smoothstep(0.88, 0.995, abs(d.y))
+                  + 2.5 * (1.0 - smoothstep(0.20, 0.75, graze));
+        return textureLod(uCloudTex, cloudUv(d), lod);
       }
       float hash12(vec2 p) {
         vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -1233,7 +1240,10 @@ function makeCloudMat(tex, R) {
         vec3 sd = normalize(uSunObj);
         vec3 acc = vec3(0.0);
         float T = 1.0;
-        float jit = hash12(gl_FragCoord.xy);   // static dither: no shimmer
+        // static dither, damped: full-range per-pixel jitter flips sparse
+        // grazing chords on/off per pixel and speckles the limb; a third of
+        // the step still breaks banding without the dots
+        float jit = hash12(gl_FragCoord.xy) * 0.35;
         // optical depth per step: step length over band thickness, capped so
         // grazing tangents thicken the limb without ring-ing the whole planet.
         // A tangent chord is ~10 band-thicknesses long and always crosses some
@@ -1243,14 +1253,14 @@ function makeCloudMat(tex, R) {
         float k = (min(tEnd, 1.8 * (uRo - uRi)) / 8.0) / (uRo - uRi) * 3.6;
         for (int i = 0; i < 8; i++) {
           vec3 p = ro + rd * ((float(i) + jit) / 8.0 * tEnd);
-          vec4 s = sampleCloud(p);
+          vec4 s = sampleCloud(p, fac);
           // crisp wisp cutoff: thin haze contributes nothing, mid density
           // reaches full weight so decks read white instead of grey smoke
           float w = smoothstep(0.10, 0.35, s.a);
           if (w <= 0.001) continue;
           // self-shadow: occlusion tap marched toward the sun
           vec3 q = p + sd * uRo * 0.045;
-          float sh = sampleCloud(q).a;
+          float sh = sampleCloud(q, fac).a;
           float sun = max(dot(normalize(p), sd), 0.0);
           float crown = 0.50 + 1.00 * s.r;     // baked crown/base shading
           float lit = (0.20 + 1.25 * sun) * crown
@@ -1260,14 +1270,21 @@ function makeCloudMat(tex, R) {
           T *= 1.0 - sig;
           if (T < 0.02) break;
         }
-        if (T > 0.985) discard;
-        // fade the whole contribution out near the silhouette: a tangent chord
-        // is several band-thicknesses long and always crosses some system,
-        // which otherwise rings the planet with a hard speckled limb. The view
-        // grazing factor crosses 0.5 well inside the disc edge, so the fade
-        // window lives there, not at the outermost pixels.
-        float fade = smoothstep(0.45, 0.78, fac);
-        gl_FragColor = vec4(acc * fade, (1.0 - T) * fade);
+        if (T > 0.985 && fac > 0.45) discard;
+        // grazing chords sample sparse texels and speckle the limb into a
+        // dotted ring; below the march's knee a single blurred tap takes
+        // over — one sample per pixel reads as a smooth horizon haze, so
+        // clouds stay visible right to the edge without the speckled ring,
+        // and systems never dissolve as they drift through the limb
+        float sil = smoothstep(0.25, 0.55, fac);
+        vec4 s0 = sampleCloud(ro, fac);
+        float w0 = smoothstep(0.08, 0.40, s0.a);
+        float sun0 = max(dot(normalize(ro), sd), 0.0);
+        float lit0 = (0.30 + 1.15 * sun0) * (0.5 + 0.9 * s0.r);
+        vec3 col = acc * sil + vec3(1.0, 0.99, 0.97) * lit0 * w0 * (1.0 - sil);
+        float al = (1.0 - T) * sil + w0 * 0.92 * (1.0 - sil);
+        if (al < 0.004) discard;
+        gl_FragColor = vec4(col, al);
       }`
   });
 }
@@ -1304,7 +1321,7 @@ function makeCloudDepthMat(tex) {
     sh.fragmentShader = sh.fragmentShader
       .replace('void main() {', 'uniform sampler2D uCloudTex;\nvarying vec2 vWindUv;\nvoid main() {')
       .replace('#include <alphatest_fragment>',
-        '\tif ( texture2D(uCloudTex, vWindUv).a < 0.4 ) discard;\n#include <alphatest_fragment>');
+        '\tif ( texture2D(uCloudTex, vWindUv).a < 0.12 ) discard;\n#include <alphatest_fragment>');
   };
   return mat;
 }
@@ -1328,7 +1345,7 @@ async function makeCloudTexture(setProgress) {
     for (let y = y0; y < y1; y++) {
       const lat = (0.5 - (y + 0.5) / H) * Math.PI;
       const cl = Math.cos(lat), sl = Math.sin(lat);
-      const pol = 1 - smoothstep(0.86, 1, Math.abs(sl));
+      const pol = 1 - smoothstep(0.97, 1, Math.abs(sl));
       for (let x = 0; x < W; x++) {
         const dx = cl * cosL[x], dy = sl, dz = cl * sinL[x];
         let f = 2.2, amp = 1, tot = 0, a = 0;

@@ -260,6 +260,17 @@ POST-SPEC UPDATES (owner direction, after the first release)
   and higher environment intensity so the panels catch the sun at any range.
 - Fighters grew twin tail fins outboard of the spine and wingtip pods that
   carry the nav lamps (a single centre fin read as a toy plane).
+- Cloud shadows and limb visibility (owner request): the shadow depth pass
+  cut at alpha 0.4 while the visible volume renders from 0.10, so most of a
+  deck cast nothing — the threshold dropped to 0.12 and dappled shadows now
+  follow the moving puffs. The polar density fade that emptied the caps above
+  ~59° was extended to the pole (with an explicit polar mip bump so the
+  equirectangular texel convergence cannot alias into a speckled star), and
+  the wide limb fade — which made scrolling systems dissolve and re-form as
+  they drifted through it — was replaced by a single-tap silhouette horizon
+  haze below the raymarch's knee: clouds stay visible right to the edge,
+  grazing chords no longer speckle, and the tangent-chord cap keeps the ring
+  soft.
 - Options menu (owner request): gear button top-right opens a drawer with
   camera presets (Overview / Close orbit / Polar, rotated with the planet's
   spin) and count sliders for structures, fleet and sky objects, each bounded
